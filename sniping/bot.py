@@ -22,7 +22,7 @@ from trader import buy_token, sell_token, get_token_price_sol
 from monitor import start_monitor, stop_monitor
 from listener import start_listener, stop_listener
 from btc_arb import btc_arb
-from sportybet.sporty import sporty_bot_manager
+from sportybet.sporty import sporty_bot_manager, LEAGUE_PRESETS
 from sportybet import sporty_database as spdb
 
 logging.basicConfig(
@@ -595,17 +595,26 @@ async def cmd_btc_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # Open to any Telegram user — each gets their own isolated SportyBet session,
 # rollover, and pick history via sporty_bot_manager. Unlike the Solana
 # sniper/BTC-arb commands above, these are intentionally NOT @owner_only.
-async def cmd_sporty(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Show SportyBet status."""
-    sbot = sporty_bot_manager.get(update.effective_user.id)
-    msg = await update.message.reply_text("Fetching SportyBet status...")
-    status = await sbot.get_status()
+# Short button labels for the per-league accumulator presets.
+_LEAGUE_BUTTON_LABELS = {
+    "ucl": "UCL Acca", "epl": "EPL Acca", "laliga": "LaLiga Acca",
+    "seriea": "Serie A Acca", "bundesliga": "Bundesliga Acca", "ligue1": "Ligue 1 Acca",
+}
+
+
+def _sporty_keyboard(sbot, with_refresh: bool = False) -> InlineKeyboardMarkup:
+    """SportyBet menu, shared by /sporty and the nav_sporty button."""
     login_label = "Logged In" if sbot.booker.is_logged_in else "Login to SportyBet"
-    keyboard = InlineKeyboardMarkup([
+    league_buttons = [
+        InlineKeyboardButton(_LEAGUE_BUTTON_LABELS.get(k, p["name"]), callback_data=f"act_sporty_league_{k}")
+        for k, p in LEAGUE_PRESETS.items()
+    ]
+    rows = [
         [
             InlineKeyboardButton("Daily Pick", callback_data="act_sporty_pick"),
             InlineKeyboardButton("Accumulator", callback_data="act_sporty_acca"),
         ],
+        *[league_buttons[i:i + 2] for i in range(0, len(league_buttons), 2)],
         [
             InlineKeyboardButton("Start Rollover", callback_data="act_sporty_rollover_start"),
             InlineKeyboardButton("Stop Rollover", callback_data="act_sporty_rollover_stop"),
@@ -614,9 +623,34 @@ async def cmd_sporty(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardButton(login_label, callback_data="act_sporty_login"),
             InlineKeyboardButton("History", callback_data="act_sporty_history"),
         ],
-        _back_button(),
-    ])
-    await msg.edit_text(status, reply_markup=keyboard)
+    ]
+    if with_refresh:
+        rows.append([InlineKeyboardButton("Refresh", callback_data="nav_sporty")])
+    rows.append(_back_button())
+    return InlineKeyboardMarkup(rows)
+
+
+def _acca_result_text(result, title: str = "Accumulator") -> str:
+    if result.success:
+        return (
+            f"{title} BOOKED!\n\n"
+            f"{result.selections_summary}\n\n"
+            f"Booking Code: {result.booking_code}"
+        )
+    text = f"{title} Result:\n\n"
+    if result.selections_summary:
+        text += f"{result.selections_summary}\n\n"
+    if result.error:
+        text += f"Note: {result.error}"
+    return text
+
+
+async def cmd_sporty(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show SportyBet status."""
+    sbot = sporty_bot_manager.get(update.effective_user.id)
+    msg = await update.message.reply_text("Fetching SportyBet status...")
+    status = await sbot.get_status()
+    await msg.edit_text(status, reply_markup=_sporty_keyboard(sbot))
 
 
 async def cmd_sporty_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -710,6 +744,47 @@ async def cmd_sporty_acca(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if result.error:
             text += f"Note: {result.error}"
         await tg_retry(lambda: msg.edit_text(text, reply_markup=InlineKeyboardMarkup([_back_button()])))
+
+
+def _make_league_acca_cmd(league_key: str):
+    """Build /acca_<league> [target_odds] [days] — like /sporty_acca, but the
+    ticket only uses that one competition's games."""
+    league_name = LEAGUE_PRESETS[league_key]["name"]
+
+    async def cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        sbot = sporty_bot_manager.get(update.effective_user.id)
+        target = settings.sporty_league_acca_target
+        days_ahead = None
+        if context.args:
+            try:
+                target = float(context.args[0])
+                if len(context.args) > 1:
+                    days_ahead = float(context.args[1])
+            except ValueError:
+                await update.message.reply_text(
+                    f"Usage: /acca_{league_key} [target_odds] [days]\n"
+                    f"Example: /acca_{league_key} 10 7  ({league_name} games within 7 days)"
+                )
+                return
+
+        chat_id = update.effective_chat.id
+        bot = context.bot
+
+        async def notify(message: str):
+            await tg_retry(lambda: bot.send_message(chat_id, message))
+
+        sbot.set_notify_callback(notify)
+        msg = await update.message.reply_text(f"Building {league_name} accumulator for {target:.0f}x odds...")
+        result = await sbot.generate_accumulator_from_sportybet(
+            target, settings, days_ahead=days_ahead, league_key=league_key,
+        )
+        await tg_retry(lambda: msg.edit_text(
+            _acca_result_text(result, f"{league_name} Accumulator"),
+            reply_markup=InlineKeyboardMarkup([_back_button()]),
+        ))
+
+    cmd.__name__ = f"cmd_acca_{league_key}"
+    return cmd
 
 
 async def cmd_sporty_rollover(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1137,24 +1212,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ── Navigation: SportyBet ─────────────────────────────────────────────
     elif data == "nav_sporty":
         status_text = await sbot.get_status()
-        login_label = "Logged In" if sbot.booker.is_logged_in else "Login to SportyBet"
-        keyboard = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("Daily Pick", callback_data="act_sporty_pick"),
-                InlineKeyboardButton("Accumulator", callback_data="act_sporty_acca"),
-            ],
-            [
-                InlineKeyboardButton("Start Rollover", callback_data="act_sporty_rollover_start"),
-                InlineKeyboardButton("Stop Rollover", callback_data="act_sporty_rollover_stop"),
-            ],
-            [
-                InlineKeyboardButton(login_label, callback_data="act_sporty_login"),
-                InlineKeyboardButton("History", callback_data="act_sporty_history"),
-            ],
-            [InlineKeyboardButton("Refresh", callback_data="nav_sporty")],
-            _back_button(),
-        ])
-        await query.edit_message_text(status_text, reply_markup=keyboard)
+        await query.edit_message_text(status_text, reply_markup=_sporty_keyboard(sbot, with_refresh=True))
 
     # ── Actions: SportyBet ────────────────────────────────────────────────
     elif data == "act_sporty_pick":
@@ -1220,6 +1278,32 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _back_button(),
         ])
         await tg_retry(lambda: query.edit_message_text(text, reply_markup=keyboard))
+
+    elif data.startswith("act_sporty_league_"):
+        league_key = data[len("act_sporty_league_"):]
+        preset = LEAGUE_PRESETS.get(league_key)
+        if not preset:
+            return
+        chat_id = query.message.chat_id
+        bot = context.bot
+
+        async def _sporty_league_notify(message: str):
+            await tg_retry(lambda: bot.send_message(chat_id, message))
+
+        sbot.set_notify_callback(_sporty_league_notify)
+        target = settings.sporty_league_acca_target
+        await query.edit_message_text(
+            f"Building {preset['name']} accumulator for {target:.0f}x odds...\n"
+            f"(Custom: /acca_{league_key} [odds] [days])"
+        )
+        result = await sbot.generate_accumulator_from_sportybet(target, settings, league_key=league_key)
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("Back to SportyBet", callback_data="nav_sporty")],
+            _back_button(),
+        ])
+        await tg_retry(lambda: query.edit_message_text(
+            _acca_result_text(result, f"{preset['name']} Accumulator"), reply_markup=keyboard,
+        ))
 
     elif data == "act_sporty_rollover_start":
         if sbot.rollover and sbot.rollover.active:
@@ -1361,6 +1445,8 @@ def main():
     app.add_handler(CommandHandler("sporty", cmd_sporty))
     app.add_handler(CommandHandler("sporty_pick", cmd_sporty_pick))
     app.add_handler(CommandHandler("sporty_acca", cmd_sporty_acca))
+    for league_key in LEAGUE_PRESETS:
+        app.add_handler(CommandHandler(f"acca_{league_key}", _make_league_acca_cmd(league_key)))
     app.add_handler(CommandHandler("sporty_rollover", cmd_sporty_rollover))
     app.add_handler(CommandHandler("sporty_stop", cmd_sporty_stop))
     app.add_handler(CommandHandler("sporty_login", cmd_sporty_login))
@@ -1406,6 +1492,10 @@ def main():
             BotCommand("sporty", "SportyBet status"),
             BotCommand("sporty_pick", "Daily pick — /sporty_pick [odds] [days]"),
             BotCommand("sporty_acca", "Accumulator — /sporty_acca [target] [days]"),
+            *[
+                BotCommand(f"acca_{k}", f"{p['name']} acca — /acca_{k} [target] [days]")
+                for k, p in LEAGUE_PRESETS.items()
+            ],
             BotCommand("sporty_rollover", "Start rollover — /sporty_rollover [odds] [days]"),
             BotCommand("sporty_stop", "Stop active rollover"),
             BotCommand("sporty_login", "Login to SportyBet (visible browser)"),
