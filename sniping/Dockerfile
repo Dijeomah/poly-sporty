@@ -5,9 +5,12 @@ FROM python:3.11-slim
 # sportybet/sporty.py SportyBetBooker.login_interactive). x11vnc exposes
 # that display over VNC; novnc/websockify bridge it to a plain browser tab
 # so CAPTCHA/2FA can be solved remotely without a native VNC client.
+# libatomic1: newer Playwright releases bundle a Node driver that links
+# against it, and python:3.11-slim doesn't ship it.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         xvfb x11vnc novnc websockify \
         wget ca-certificates gnupg \
+        libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
