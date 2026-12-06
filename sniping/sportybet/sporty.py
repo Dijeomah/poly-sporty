@@ -35,6 +35,62 @@ from . import claude_analyst
 logger = logging.getLogger("sporty")
 
 
+# ── League priority ──────────────────────────────────────────────────────────
+# Matched on SportyBet's Sportradar tournament id (event.sport.category.
+# tournament.id), never the name — "Premier League" also exists in Kenya,
+# Russia, Egypt, etc. IDs verified against SportyBet's live event feed.
+
+# Per-league accumulator presets (/acca_<key> commands + menu buttons).
+LEAGUE_PRESETS: dict[str, dict] = {
+    "ucl":        {"name": "Champions League", "ids": {"sr:tournament:7"}},
+    "epl":        {"name": "Premier League",   "ids": {"sr:tournament:17"}},
+    "laliga":     {"name": "LaLiga",           "ids": {"sr:tournament:8"}},
+    "seriea":     {"name": "Serie A",          "ids": {"sr:tournament:23"}},
+    "bundesliga": {"name": "Bundesliga",       "ids": {"sr:tournament:35"}},
+    "ligue1":     {"name": "Ligue 1",          "ids": {"sr:tournament:34"}},
+}
+
+# Tier 1: UCL + the big five leagues.
+TIER1_TOURNAMENTS = set().union(*(p["ids"] for p in LEAGUE_PRESETS.values()))
+
+# Tier 2: other major competitions worth using when tier 1 can't fill a ticket.
+TIER2_TOURNAMENTS = {
+    "sr:tournament:679",    # UEFA Europa League
+    "sr:tournament:34480",  # UEFA Conference League
+    "sr:tournament:18",     # England Championship
+    "sr:tournament:19",     # FA Cup
+    "sr:tournament:21",     # EFL Cup
+    "sr:tournament:37",     # Eredivisie
+    "sr:tournament:238",    # Primeira Liga
+    "sr:tournament:52",     # Turkey Super Lig
+    "sr:tournament:36",     # Scottish Premiership
+    "sr:tournament:38",     # Belgian Pro League
+    "sr:tournament:329",    # Copa del Rey
+    "sr:tournament:217",    # DFB Pokal
+    "sr:tournament:328",    # Coppa Italia
+    "sr:tournament:335",    # Coupe de France
+    "sr:tournament:325",    # Brasileirao Serie A
+    "sr:tournament:242",    # MLS
+    "sr:tournament:955",    # Saudi Pro League
+    "sr:tournament:132",    # NBA
+    "sr:tournament:138",    # EuroLeague
+    "sr:tournament:234",    # NHL
+}
+# Tennis tournaments get a new id per event, so tier them by category.
+TIER2_CATEGORIES = {"atp", "wta"}
+
+
+def league_tier(event: dict) -> int:
+    """1 = UCL/big five, 2 = other major competition, 3 = everything else."""
+    category = event.get("sport", {}).get("category", {})
+    tid = category.get("tournament", {}).get("id", "")
+    if tid in TIER1_TOURNAMENTS:
+        return 1
+    if tid in TIER2_TOURNAMENTS or (category.get("name") or "").strip().lower() in TIER2_CATEGORIES:
+        return 2
+    return 3
+
+
 # ── Data Classes ─────────────────────────────────────────────────────────────
 
 @dataclass
@@ -1293,7 +1349,7 @@ class SportyBetBooker:
     # cases" where Under gets picked anyway.
     _UNDER_BIAS = 1.08
 
-    def find_safest_selection(self, event: dict) -> Optional[dict]:
+    def find_safest_selection(self, event: dict, max_odds: Optional[float] = None) -> Optional[dict]:
         """Scan this event's verified-safe markets and return the safest outcome.
 
         Rather than only ever betting the match-winner (1X2/Winner) market,
@@ -1318,7 +1374,7 @@ class SportyBetBooker:
                     odds = float(o.get("odds", 0))
                 except (TypeError, ValueError):
                     continue
-                if odds < self._SAFE_PICK_MIN_ODDS or odds > self._SAFE_PICK_MAX_ODDS:
+                if odds < self._SAFE_PICK_MIN_ODDS or odds > (max_odds or self._SAFE_PICK_MAX_ODDS):
                     continue
 
                 desc = (o.get("desc") or "").strip().lower()
@@ -1335,6 +1391,41 @@ class SportyBetBooker:
                         "specifier": m.get("specifier"),
                     }
         return best
+
+    def find_outcome(self, event: dict, market_name: str, outcome_desc: str,
+                     specifier: Optional[str] = None) -> Optional[dict]:
+        """Look up a specific (market, outcome[, specifier]) on this event —
+        used to turn Claude's chosen selection back into real SportyBet ids
+        and live odds. Only verified-safe markets are eligible. Returns the
+        same dict shape as find_safest_selection, or None if not found.
+        """
+        want_market = (market_name or "").strip().lower()
+        want_desc = (outcome_desc or "").strip().lower()
+        want_spec = (specifier or "").strip().lower() or None
+        if want_market not in self._SAFE_MARKET_NAMES:
+            return None
+        for m in event.get("markets", []):
+            name = m.get("name") or m.get("desc") or ""
+            if name.strip().lower() != want_market:
+                continue
+            if want_spec and (m.get("specifier") or "").strip().lower() != want_spec:
+                continue
+            for o in m.get("outcomes", []):
+                if (o.get("desc") or "").strip().lower() != want_desc:
+                    continue
+                try:
+                    odds = float(o.get("odds", 0))
+                except (TypeError, ValueError):
+                    return None
+                return {
+                    "market_id": str(m.get("id")),
+                    "market_name": name,
+                    "outcome_id": str(o.get("id")),
+                    "outcome_desc": o.get("desc", ""),
+                    "odds": odds,
+                    "specifier": m.get("specifier"),
+                }
+        return None
 
     @staticmethod
     def _classify_pick(market_name: str, outcome_desc: str) -> str:
@@ -1899,7 +1990,10 @@ class SportyBot:
 
         return "\n".join(lines)
 
-    async def _sportybet_candidates(self, days_ahead: Optional[float] = None) -> list[dict]:
+    async def _sportybet_candidates(self, days_ahead: Optional[float] = None,
+                                    leagues: Optional[set] = None,
+                                    big_leagues_only: bool = True,
+                                    max_pick_odds: Optional[float] = None) -> list[dict]:
         """Build a candidate pool DIRECTLY from SportyBet's own live events,
         ranked by each event's safest-market implied win probability.
 
@@ -1909,15 +2003,29 @@ class SportyBot:
         is exactly the waste seen in generate_accumulator: often a third to
         half of Odds-API-sourced legs don't match anything on SportyBet).
 
+        leagues: if given, only events whose tournament id is in this set
+            (the per-league accumulator presets).
+        big_leagues_only: otherwise keep only tier 1/2 competitions (see
+            league_tier) — falls back to every league only when no big-league
+            game qualifies at all.
+        max_pick_odds: an event qualifies if it has any verified-safe outcome
+            between 1.20 and this; `safe` is the safest such outcome, preferring
+            the classic 1.20-1.67 window. Claude may later swap in a better one.
+
         Returns a list of dicts: {event, sport_id, home_team, away_team,
-        league, commence_time, safe}, sorted safest (lowest odds) first.
+        league, tier, commence_time, safe}, sorted by league tier, then
+        safest (lowest odds) first.
         """
         now_ms = time.time() * 1000
         seen_sport_ids = set()
         candidates = []
         sport_name_by_id = {v: k for k, v in self.booker.SPORT_IDS.items()}
 
-        for sport_id in self.booker.SPORT_IDS.values():
+        sport_ids = self.booker.SPORT_IDS.values()
+        if leagues:  # every preset league is football
+            sport_ids = ["sr:sport:1"]
+
+        for sport_id in sport_ids:
             if sport_id in seen_sport_ids:  # rugbyleague/rugbyunion/rugby all share sr:sport:12
                 continue
             seen_sport_ids.add(sport_id)
@@ -1938,7 +2046,13 @@ class SportyBot:
                     if not (now_ms <= start_ms <= now_ms + days_ahead * 86400000):
                         continue
 
+                tournament = event.get("sport", {}).get("category", {}).get("tournament", {})
+                if leagues and tournament.get("id") not in leagues:
+                    continue
+
                 safe = self.booker.find_safest_selection(event)
+                if not safe and max_pick_odds:
+                    safe = self.booker.find_safest_selection(event, max_odds=max_pick_odds)
                 if not safe:
                     continue
 
@@ -1948,19 +2062,26 @@ class SportyBot:
                         start_ms / 1000, tz=timezone.utc
                     ).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-                tournament = event.get("sport", {}).get("category", {}).get("tournament", {})
                 candidates.append({
                     "event": event,
                     "sport_id": sport_id,
                     "home_team": event.get("homeTeamName", ""),
                     "away_team": event.get("awayTeamName", ""),
                     "league": tournament.get("name", ""),
+                    "tier": league_tier(event),
                     "sport": sport_name_by_id.get(sport_id, ""),
                     "commence_time": commence_time,
                     "safe": safe,
                 })
 
-        candidates.sort(key=lambda c: c["safe"]["odds"])
+        if not leagues and big_leagues_only:
+            big = [c for c in candidates if c["tier"] <= 2]
+            if big:
+                candidates = big
+            else:
+                logger.info("No big-league games qualify — falling back to all leagues")
+
+        candidates.sort(key=lambda c: (c["tier"], c["safe"]["odds"]))
         logger.info(f"Built {len(candidates)} bookable candidates directly from SportyBet's own events")
         return candidates
 
@@ -1987,17 +2108,21 @@ class SportyBot:
 
         research = getattr(settings, "sporty_claude_research", True)
         min_conf = getattr(settings, "sporty_claude_min_confidence", 0.75)
+        min_odds = getattr(settings, "sporty_min_pick_odds", self.booker._SAFE_PICK_MIN_ODDS)
+        max_odds = getattr(settings, "sporty_max_pick_odds", 3.0)
         pool = candidates[:getattr(settings, "sporty_claude_max_games", 30)]
 
         await self._notify(
             f"Claude is analysing {len(pool)} games"
-            f"{' (researching form, injuries, H2H)' if research else ''}... "
-            f"this can take a few minutes."
+            f"{' (H2H, form, injuries)' if research else ''} and choosing the best "
+            f"selection on each (min odds {min_odds:.2f})... this can take a few minutes."
         )
 
         try:
             analysis = await claude_analyst.analyze_all(
-                pool, self.booker._SAFE_MARKET_NAMES, research=research
+                pool, self.booker._SAFE_MARKET_NAMES, research=research,
+                choose_selection={"min_odds": min_odds, "max_odds": max_odds,
+                                  "min_confidence": min_conf},
             )
         except Exception as e:
             logger.error(f"Claude analysis failed: {e}")
@@ -2014,11 +2139,29 @@ class SportyBot:
                 skipped += 1
                 continue
             c = {**c, "claude": v}
+            # Swap in Claude's chosen selection — re-read from the live event
+            # so ids/odds are SportyBet's real ones, never Claude's text. If it
+            # can't be found or breaks the odds floor/cap, the confidence was
+            # about a pick we can't book, so drop the game rather than
+            # misattribute that confidence to the default pick.
+            chosen = v.get("pick")
+            if chosen:
+                sel = self.booker.find_outcome(
+                    c["event"], chosen.get("market"), chosen.get("outcome"), chosen.get("specifier"),
+                )
+                if not sel or not (min_odds <= sel["odds"] <= max_odds):
+                    logger.info(
+                        f"Claude pick unusable for {c['home_team']} vs {c['away_team']}: {chosen} -> {sel}"
+                    )
+                    skipped += 1
+                    continue
+                c["safe"] = sel
             if v["verdict"] == "avoid" or v["confidence"] < min_conf:
                 vetoed.append(c)
             else:
                 approved.append(c)
-        approved.sort(key=lambda c: -c["claude"]["confidence"])
+        # Big leagues first, then Claude's confidence.
+        approved.sort(key=lambda c: (c.get("tier", 3), -c["claude"]["confidence"]))
 
         lines = [
             f"Claude analysed {len(pool) - skipped} games: "
@@ -2107,7 +2250,8 @@ class SportyBot:
 
     async def generate_accumulator_from_sportybet(self, target_odds: float, settings,
                                                    days_ahead: Optional[float] = None,
-                                                   enforce_daily_limit: bool = True) -> BookingResult:
+                                                   enforce_daily_limit: bool = True,
+                                                   league_key: Optional[str] = None) -> BookingResult:
         """Build an accumulator sourced DIRECTLY from SportyBet's own event list.
 
         Unlike generate_accumulator() (which sources from The Odds API and
@@ -2126,6 +2270,8 @@ class SportyBot:
             settings: BotSettings instance
             days_ahead: Only consider games within this many days from now
             enforce_daily_limit: apply the 5/day manual-generation cap
+            league_key: a LEAGUE_PRESETS key (e.g. "epl") to build the ticket
+                from that one competition only
 
         Returns:
             BookingResult
@@ -2140,16 +2286,29 @@ class SportyBot:
                 error=f"Daily limit reached ({MAX_DAILY_RUNS} accumulator generations/day). Try again tomorrow.",
             )
 
+        preset = LEAGUE_PRESETS.get(league_key) if league_key else None
+        if league_key and not preset:
+            return BookingResult(success=False, error=f"Unknown league '{league_key}'")
+        scope = preset["name"] if preset else "top leagues"
+
         window_note = f" (within {days_ahead:.0f}d)" if days_ahead else ""
         await self._notify(
-            f"Curating accumulator for {target_odds:.0f}x directly from SportyBet's "
+            f"Curating {scope} accumulator for {target_odds:.0f}x from SportyBet's "
             f"own events{window_note}... (generation {runs_today + 1}/{MAX_DAILY_RUNS} today)"
         )
 
         try:
-            candidates = await self._sportybet_candidates(days_ahead=days_ahead)
+            candidates = await self._sportybet_candidates(
+                days_ahead=days_ahead,
+                leagues=preset["ids"] if preset else None,
+                big_leagues_only=getattr(settings, "sporty_big_leagues_only", True),
+                max_pick_odds=getattr(settings, "sporty_max_pick_odds", 3.0),
+            )
             if not candidates:
-                return BookingResult(success=False, error="No SportyBet events found matching criteria")
+                return BookingResult(
+                    success=False,
+                    error=f"No upcoming {scope} games on SportyBet{window_note}",
+                )
 
             # Exclude games already used in a ticket generated earlier today,
             # so a regenerate gives genuinely different games/selections.
@@ -2199,10 +2358,11 @@ class SportyBot:
 
                 current_odds *= safe["odds"]
                 claude_note = f" | Claude {c['claude']['confidence']:.0%}" if c.get("claude") else ""
-                summary_lines.append(
-                    f"{len(api_selections)}. {c['home_team']} vs {c['away_team']}\n"
+                line = (
+                    f"{len(api_selections)}. {c['home_team']} vs {c['away_team']} ({c['league']})\n"
                     f"   {leg_desc} @ {safe['odds']:.2f}{claude_note}"
                 )
+                summary_lines.append((line, (c.get("claude") or {}).get("note", "")))
                 leg_details.append({
                     "event_id": c["event"]["eventId"],
                     "home_team": c["home_team"],
@@ -2219,7 +2379,13 @@ class SportyBot:
             if not api_selections:
                 return BookingResult(success=False, error="No SportyBet events found matching criteria")
 
-            summary = "\n".join(summary_lines)
+            # Claude's one-line H2H/form reason per leg, when short enough to
+            # keep the Telegram message under its 4096-char limit.
+            show_notes = len(summary_lines) <= 12
+            summary = "\n".join(
+                line + (f"\n   {note[:110]}" if show_notes and note else "")
+                for line, note in summary_lines
+            )
             summary += f"\n\nTotal Odds: {current_odds:.2f}"
             summary += f"\nTarget: {target_odds:.2f}"
             summary += f"\nLegs: {len(api_selections)}"

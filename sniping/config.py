@@ -62,6 +62,10 @@ class BotSettings:
     sporty_rollover_days: int = 10         # Default rollover period
     sporty_acca_target: float = 100.0      # Default accumulator target odds
     sporty_max_legs: int = 40              # Max accumulator legs
+    sporty_league_acca_target: float = 10.0  # Default target for per-league accas (/acca_epl etc.)
+    sporty_big_leagues_only: bool = True   # General acca: only UCL/big-five + other major comps
+    sporty_min_pick_odds: float = 1.20     # Odds floor for any selection
+    sporty_max_pick_odds: float = 3.0      # Cap on higher-odds selections Claude may choose
     sporty_enabled: bool = True            # Toggle SportyBet on/off
 
     # ── Claude analysis of generated picks (sportybet/claude_analyst.py) ─────

@@ -43,7 +43,8 @@ def _load_system_prompt() -> str:
         return f.read()
 
 
-def _format_match_for_prompt(index: int, candidate: dict, safe_market_names: set) -> str:
+def _format_match_for_prompt(index: int, candidate: dict, safe_market_names: set,
+                             choose: bool = False) -> str:
     """Render one candidate as text: the pick the bot wants to back, plus
     every safe/bookable market's odds for cross-market checks.
 
@@ -60,7 +61,10 @@ def _format_match_for_prompt(index: int, candidate: dict, safe_market_names: set
 
     safe = candidate.get("safe")
     pick = candidate.get("pick")
-    if safe:
+    if safe and choose:
+        lines.append(f"Bot's default (safest-priced) pick: {safe['market_name']}: "
+                     f"{safe['outcome_desc']} @ {safe['odds']:.2f}")
+    elif safe:
         lines.append(f"Pick to evaluate: {safe['market_name']}: {safe['outcome_desc']} @ {safe['odds']:.2f}")
     elif pick:
         lines.append(f"Pick to evaluate: {pick['market']}: {pick['outcome']} @ {pick['odds']:.2f}")
@@ -83,20 +87,33 @@ def _format_match_for_prompt(index: int, candidate: dict, safe_market_names: set
     return "\n".join(lines)
 
 
-def _build_user_prompt(candidates: list[dict], safe_market_names: set, research: bool) -> str:
+def _build_user_prompt(candidates: list[dict], safe_market_names: set, research: bool,
+                       choose_selection: Optional[dict] = None) -> str:
+    choose = bool(choose_selection)
     sections = [
-        _format_match_for_prompt(i, c, safe_market_names)
+        _format_match_for_prompt(i, c, safe_market_names, choose=choose)
         for i, c in enumerate(candidates)
     ]
     mode = (
-        "Web research is ENABLED for this run: use WebSearch/WebFetch to check "
-        "each match's recent form, injuries/suspensions, head-to-head, likely "
-        "lineups and motivation before scoring it."
+        "Web research is ENABLED for this run: for EVERY match, look up the "
+        "head-to-head record (last ~5 meetings) first, then recent form, "
+        "injuries/suspensions, likely lineups and motivation before scoring it."
         if research else
         "Web research is DISABLED for this run: analyze from the odds only."
     )
+    if choose:
+        task = (
+            "Task mode: CHOOSE SELECTION. For each match, pick the single best "
+            "selection from its listed markets (see 'Choosing the selection' in "
+            "your instructions) and return it in `pick`. Constraints for this run: "
+            f"odds must be between {choose_selection['min_odds']:.2f} and "
+            f"{choose_selection['max_odds']:.2f}; the bot keeps only picks you rate "
+            f"at confidence >= {choose_selection['min_confidence']:.2f}."
+        )
+    else:
+        task = "Task mode: EVALUATE PICK. Judge the given 'Pick to evaluate' on each match; omit `pick`."
     return (
-        f"{mode}\n\nAnalyze these live SportyBet matches and return your "
+        f"{mode}\n\n{task}\n\nAnalyze these live SportyBet matches and return your "
         "verdicts per the required JSON output format.\n\n" + "\n\n".join(sections)
     )
 
@@ -114,7 +131,8 @@ def _extract_json_block(text: str) -> Optional[dict]:
 
 
 async def analyze_candidates(candidates: list[dict], safe_market_names: set,
-                             research: bool = True) -> Optional[dict]:
+                             research: bool = True,
+                             choose_selection: Optional[dict] = None) -> Optional[dict]:
     """Ask the SportyBet Analyst agent (via the Claude Code CLI) to score
     one batch of curated candidates.
 
@@ -131,7 +149,7 @@ async def analyze_candidates(candidates: list[dict], safe_market_names: set,
         return None
 
     system_prompt = _load_system_prompt()
-    user_prompt = _build_user_prompt(candidates, safe_market_names, research)
+    user_prompt = _build_user_prompt(candidates, safe_market_names, research, choose_selection)
     timeout = RESEARCH_TIMEOUT_SEC if research else ODDS_ONLY_TIMEOUT_SEC
 
     # Only the web tools, never file/shell tools — and run from an empty
@@ -205,11 +223,18 @@ async def analyze_candidates(candidates: list[dict], safe_market_names: set,
 
 async def analyze_all(candidates: list[dict], safe_market_names: set,
                       research: bool = True, batch_size: int = 5,
-                      concurrency: int = 4) -> Optional[tuple[list[Optional[dict]], list[dict]]]:
+                      concurrency: int = 4,
+                      choose_selection: Optional[dict] = None,
+                      ) -> Optional[tuple[list[Optional[dict]], list[dict]]]:
     """Score every candidate, split into batches run `concurrency` at a time.
 
+    choose_selection: {min_odds, max_odds, min_confidence} switches Claude
+    from judging the bot's pick to choosing the best selection itself; each
+    verdict then carries `pick` = {market, outcome, specifier}, and
+    `confidence` refers to that chosen pick.
+
     Returns (verdicts, flags): `verdicts[i]` is Claude's verdict dict for
-    `candidates[i]` ({confidence, verdict, note}), or None if that
+    `candidates[i]` ({confidence, verdict, note[, pick]}), or None if that
     candidate's batch failed or Claude skipped it. `flags` carry
     `match_index` remapped to positions in `candidates`. Returns None only
     if every batch failed.
@@ -222,7 +247,8 @@ async def analyze_all(candidates: list[dict], safe_market_names: set,
 
     async def run(batch):
         async with sem:
-            return await analyze_candidates(batch, safe_market_names, research=research)
+            return await analyze_candidates(batch, safe_market_names, research=research,
+                                            choose_selection=choose_selection)
 
     results = await asyncio.gather(*(run(b) for _, b in batches), return_exceptions=True)
 
@@ -244,11 +270,23 @@ async def analyze_all(candidates: list[dict], safe_market_names: set,
                 confidence = float(p.get("confidence", 0))
             except (TypeError, ValueError):
                 continue
-            verdicts[start + i] = {
+            verdict = {
                 "confidence": confidence,
                 "verdict": str(p.get("verdict", "back")).lower(),
                 "note": p.get("note", ""),
             }
+            pick = p.get("pick")
+            if choose_selection:
+                # In choose mode a verdict without a usable pick can't be
+                # booked — leave it None (counted as not analysed).
+                if not (isinstance(pick, dict) and pick.get("market") and pick.get("outcome")):
+                    continue
+                verdict["pick"] = {
+                    "market": str(pick["market"]),
+                    "outcome": str(pick["outcome"]),
+                    "specifier": str(pick["specifier"]) if pick.get("specifier") else None,
+                }
+            verdicts[start + i] = verdict
         for f in result.get("flags", []):
             i = f.get("match_index")
             if isinstance(i, int) and 0 <= i < len(batch):

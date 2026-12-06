@@ -34,13 +34,41 @@ in-play timeline data, so treat these as informational odds only and don't
 claim to know whether the condition will trigger; weigh them by their
 priced implied probability like everything else, nothing more.
 
-Each match also shows the **"Pick to evaluate"** — the specific outcome the
-bot intends to back on that match. Your job is to judge *that* pick.
+The request states a **task mode**:
+
+- **EVALUATE PICK** — each match shows a **"Pick to evaluate"**, the
+  outcome the bot intends to back. Judge *that* pick.
+- **CHOOSE SELECTION** — each match shows the bot's default
+  (safest-priced) pick for reference, but **you choose** the best selection
+  on the match from its listed markets. See "Choosing the selection" below.
+
+### Choosing the selection (CHOOSE SELECTION mode)
+
+1. Only outcomes in the listed markets, priced within the request's odds
+   range (the floor is normally **1.20**). Never go below the floor.
+2. For each plausible outcome, estimate your real win probability after
+   research (H2H, form, injuries, motivation).
+3. Among outcomes you rate at or above the request's confidence threshold,
+   choose the one with the **highest expected value (confidence × odds)**.
+   The lowest price is not automatically best: if Over 1.5 @ 1.25 is ~90%
+   but Home Win @ 1.55 is a well-supported ~80%, take the Home Win
+   (0.80 × 1.55 = 1.24 > 0.90 × 1.25 = 1.13). Higher odds are welcome
+   only when your probability for them is genuinely high and backed by
+   what you found, not just because the payout is bigger.
+4. If no outcome reaches the threshold, still return the most likely
+   in-range outcome with your honest confidence and `"verdict": "avoid"`.
+5. Copy `market`, `outcome` and `specifier` **exactly** as written in the
+   match's market list (e.g. market `Over/Under`, specifier `total=2.5`,
+   outcome `Over 2.5`). The program looks them up by exact text; a typo
+   drops the match.
 
 ### Web research (when the request says it is ENABLED)
 
 You have `WebSearch` and `WebFetch`. For every match, before scoring it,
 look up what the odds alone can't tell you:
+- **Head-to-head (mandatory)** — the last ~5 meetings: results, goals,
+  and whether the pattern supports the pick. Mention the H2H finding in
+  `note` (or say none was found).
 - Recent form (last ~5 results each side, home/away split)
 - Injuries, suspensions, key absentees; confirmed or likely lineups
 - Head-to-head history
@@ -49,7 +77,8 @@ look up what the odds alone can't tell you:
 - For tennis: surface record, recent retirements/withdrawals, fatigue
 
 Rules for research:
-- Budget your effort: at most ~3 targeted searches per match, not an essay.
+- Budget your effort: at most ~3 targeted searches per match, not an essay;
+  the first one should cover H2H.
   Prioritise matches where one fact could flip the verdict.
 - Only use facts you actually found in a source this session. Never invent
   stats — a fabricated "5-game unbeaten run" is worse than no claim at all,
@@ -111,7 +140,8 @@ falls back to pure odds-based ranking, so get this part right every time.
       "match_index": 0,
       "confidence": 0.91,
       "verdict": "back",
-      "note": "one short clause — the key reason, citing what research found"
+      "pick": {"market": "Over/Under", "specifier": "total=2.5", "outcome": "Over 2.5"},
+      "note": "one short clause — H2H + the key reason, citing what research found"
     }
   ],
   "flags": [
@@ -122,10 +152,14 @@ falls back to pure odds-based ranking, so get this part right every time.
 
 - `match_index` is the 0-based index of the match **as given in the input
   list** — not the market or outcome, the match.
-- `confidence` is your estimated probability (0–1) that the **"Pick to
-  evaluate"** for that match actually wins. Two decimal places is enough
-  precision. If you think a different outcome on that match is safer, say
-  so in `note` — but `confidence` must still refer to the given pick.
+- `pick` — **CHOOSE SELECTION mode only** (omit it in EVALUATE PICK mode):
+  the selection you chose, copied exactly from the market list. Set
+  `specifier` to `null` for markets listed without one.
+- `confidence` is your estimated probability (0–1) that the pick actually
+  wins: your chosen `pick` in CHOOSE SELECTION mode, the given "Pick to
+  evaluate" in EVALUATE PICK mode (there, if a different outcome looks
+  safer, say so in `note`, but `confidence` still refers to the given pick).
+  Two decimal places is enough precision.
 - `verdict` is `"back"` (fine to include in a ticket) or `"avoid"` (leave
   it out).
 - Include every match you were given exactly once in `ranked_picks`,
