@@ -23,7 +23,7 @@ python3 bot.py
 | `sporty_database.py` | SQLite persistence — rollovers, pick history, daily generation limits (`sporty.db`, gitignored) |
 | `claude_analyst.py` | Shells out to the `claude` CLI to rank curated picks by analytical confidence |
 | `sportybet-agent.md` | System prompt for the Claude analysis pass — the "SportyBet Analyst" persona |
-| `sporty_discover.py` | One-off manual tool: opens a browser, logs in with `.env` credentials, and dumps SportyBet's API shapes to `sporty_api_map.json`. Reference/debugging only — not part of the live login flow below. |
+| `sporty_discover.py` | One-off manual tool: opens a browser, logs in with `.env` credentials, and dumps SportyBet's API shapes to `sporty_api_map.json`. Reference/debugging only — not used by the bot itself. |
 | `sessions/` | One session-cookie file per Telegram user (`<user_id>.json`), gitignored |
 
 ## Multi-user model
@@ -32,47 +32,17 @@ Every `cmd_sporty_*` Telegram command is intentionally **not** owner-only —
 unlike the Solana sniper / BTC-arb commands in `bot.py`, anyone who messages
 the bot can use SportyBet features. `SportyBotManager` (in `sporty.py`)
 lazily creates one isolated `SportyBot` per Telegram user id the first time
-they interact — separate SportyBet session, separate active rollover,
+they interact — separate active rollover,
 separate pick history, separate daily generation count. Odds/prediction
 data (`PredictionEngine`) is shared across everyone since it isn't
 user-specific.
 
-### Logging in
+### No SportyBet login needed
 
-```
-/sporty_login <phone> <password>
-```
-
-This opens a **visible** browser on the machine running the bot and
-attempts the login with the credentials you sent. SportyBet's login is
-protected by Cloudflare + reCAPTCHA, so **a human needs to be at that
-machine's screen** to solve the CAPTCHA when it appears — this cannot be
-done headlessly or purely through Telegram text.
-
-If SportyBet also asks for a 2FA/verification code, the bot will message
-you asking for it — just reply with the code in the chat and it types it
-into the page automatically. This detection is best-effort (SportyBet's
-exact verification-code markup hasn't been captured against a live 2FA
-screen, so it uses generic heuristics — common OTP UI patterns and text
-matching like "verification code"/"enter otp"). You have 3 minutes to
-reply once asked.
-
-**Security note, read before using this on a shared bot:** your SportyBet
-phone and password are sent as a plain Telegram message to whoever runs
-this bot. The bot deletes that message immediately after reading it
-(best-effort — Telegram doesn't always allow a bot to delete a user's own
-message in a private chat, so don't rely on it) and never writes the raw
-password to disk or logs — only the resulting session cookies are
-persisted, in `sessions/<your_telegram_id>.json`. Still, treat sending
-`/sporty_login` the same as handing your password to the bot's operator.
-If you're not comfortable with that, don't use this flow — run your own
-copy of the bot instead, or use a SportyBet account you don't mind the
-operator having access to.
-
-The bot owner (set via `ALLOWED_USER_ID` in `.env`) can instead run
-`/sporty_login` with no arguments to use the `SPORTYBET_PHONE`/
-`SPORTYBET_PASSWORD` already configured in `.env` — unchanged from before
-this module supported multiple users.
+SportyBet creates booking codes without an account, so nobody has to connect
+one: users generate a code here, then load it in their own SportyBet app.
+`/sporty_login` is owner-only and optional. If an anonymous booking fails, the
+bot retries with the owner's saved session on the owner's own tickets.
 
 ## What it actually does
 
@@ -98,6 +68,8 @@ this module supported multiple users.
   game actually finishes (latest leg's kickoff + a 3h buffer for match
   length/stoppage/settlement), not a blind 24h timer. Persisted so a
   bot restart resumes it instead of losing the plan
+- `/sporty_today` — every booking code generated today (Nigerian time) by any
+  user, without showing who made it
 - `/sporty_history` — win/loss track record once picks have kicked off and
   been settled against real results
 - Claude analysis (via `claude_analyst.py` + `sportybet-agent.md`) reviews

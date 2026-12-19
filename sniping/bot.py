@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from datetime import datetime, timezone
 from functools import wraps
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import NetworkError, TimedOut
@@ -188,8 +189,11 @@ def _back_button(label="Back to Menu"):
 
 
 # ── /start ────────────────────────────────────────────────────────────────────
-@owner_only
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Everyone but the owner only has the SportyBet features.
+    if update.effective_user.id != ALLOWED_USER_ID:
+        await cmd_sporty(update, context)
+        return
     text = await _main_menu_text()
     await update.message.reply_text(
         text,
@@ -604,7 +608,6 @@ _LEAGUE_BUTTON_LABELS = {
 
 def _sporty_keyboard(sbot, with_refresh: bool = False) -> InlineKeyboardMarkup:
     """SportyBet menu, shared by /sporty and the nav_sporty button."""
-    login_label = "Logged In" if sbot.booker.is_logged_in else "Login to SportyBet"
     league_buttons = [
         InlineKeyboardButton(_LEAGUE_BUTTON_LABELS.get(k, p["name"]), callback_data=f"act_sporty_league_{k}")
         for k, p in LEAGUE_PRESETS.items()
@@ -620,7 +623,7 @@ def _sporty_keyboard(sbot, with_refresh: bool = False) -> InlineKeyboardMarkup:
             InlineKeyboardButton("Stop Rollover", callback_data="act_sporty_rollover_stop"),
         ],
         [
-            InlineKeyboardButton(login_label, callback_data="act_sporty_login"),
+            InlineKeyboardButton("Today's Codes", callback_data="act_sporty_today"),
             InlineKeyboardButton("History", callback_data="act_sporty_history"),
         ],
     ]
@@ -845,6 +848,7 @@ async def cmd_sporty_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+@owner_only
 async def cmd_sporty_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Log in to SportyBet interactively. Usage: /sporty_login [phone] [password]
 
@@ -856,8 +860,9 @@ async def cmd_sporty_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
     permit that in a private chat — don't rely on it; treat this the same
     as sending your password to whoever runs this bot).
 
-    With no args: the bot owner falls back to the SPORTYBET_PHONE/PASSWORD
-    configured in .env. Anyone else must pass their own phone + password.
+    Owner-only and optional: booking codes don't need a login, so a saved
+    session is only a fallback. With no args, uses SPORTYBET_PHONE/PASSWORD
+    from .env.
     """
     sbot = sporty_bot_manager.get(update.effective_user.id)
     phone = password = None
@@ -871,13 +876,6 @@ async def cmd_sporty_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await context.bot.delete_message(update.effective_chat.id, update.message.message_id)
         except Exception:
             logger.warning("Could not delete credential message (Telegram may restrict this in private chats)")
-    elif update.effective_user.id != ALLOWED_USER_ID:
-        await update.message.reply_text(
-            "Usage: /sporty_login <phone> <password>\n"
-            "Your SportyBet phone + password — this bot logs in on its host "
-            "machine's browser (a human there still solves any CAPTCHA)."
-        )
-        return
 
     await update.message.reply_text(
         "Opening SportyBet in a visible browser...\n"
@@ -952,6 +950,51 @@ async def _sporty_history_text(telegram_user_id) -> str:
     return "\n".join(lines)
 
 
+def _kickoff(leg: dict) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(leg["commence_time"].replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+async def _sporty_today_text() -> str:
+    """Build the list of all codes generated today, by any user."""
+    tickets = await spdb.get_todays_codes()
+    if not tickets:
+        return "No booking codes generated yet today.\nCreate one with /sporty_pick or /sporty_acca."
+
+    now = datetime.now(timezone.utc)
+    max_legs = 5
+    text = f"Today's Booking Codes ({len(tickets)})\n" + "=" * 28
+    for shown, t in enumerate(tickets):
+        legs = t["legs"]
+        started = any(k and k <= now for k in map(_kickoff, legs))
+        block = f"\n\nCode: {t['code']}  |  {t['total_odds']:.2f}x  |  {len(legs)} game(s)"
+        if started:
+            block += "\n(some games have already started)"
+        for leg in legs[:max_legs]:
+            block += f"\n- {leg['home_team']} vs {leg['away_team']}: {leg['selection']} @ {leg['odds']:.2f}"
+        if len(legs) > max_legs:
+            block += f"\n  ...and {len(legs) - max_legs} more"
+        # Telegram rejects messages over 4096 characters.
+        if len(text) + len(block) > 3900:
+            text += f"\n\n...and {len(tickets) - shown} older code(s)"
+            break
+        text += block
+    return text
+
+
+async def cmd_sporty_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show every booking code generated today, by any user."""
+    await update.message.reply_text(
+        await _sporty_today_text(),
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("Back to SportyBet", callback_data="nav_sporty")],
+        ]),
+    )
+
+
 async def cmd_sporty_history(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Show win/loss track record for past SportyBet picks."""
     text = await _sporty_history_text(update.effective_user.id)
@@ -964,6 +1007,9 @@ async def cmd_sporty_history(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data
+    # "Back to Menu" for non-owners means the SportyBet menu.
+    if data == "nav_main" and not _check_callback_auth(query):
+        data = "nav_sporty"
     # SportyBet buttons are open to any user (each gets their own isolated
     # session via sporty_bot_manager); every other button stays owner-only.
     is_sporty_button = data.startswith(("nav_sporty", "act_sporty"))
@@ -1396,6 +1442,14 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ]),
             )
 
+    elif data == "act_sporty_today":
+        await query.edit_message_text(
+            await _sporty_today_text(),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("Back to SportyBet", callback_data="nav_sporty")],
+            ]),
+        )
+
     elif data == "act_sporty_history":
         text = await _sporty_history_text(query.from_user.id)
         keyboard = InlineKeyboardMarkup([
@@ -1450,6 +1504,7 @@ def main():
     app.add_handler(CommandHandler("sporty_rollover", cmd_sporty_rollover))
     app.add_handler(CommandHandler("sporty_stop", cmd_sporty_stop))
     app.add_handler(CommandHandler("sporty_login", cmd_sporty_login))
+    app.add_handler(CommandHandler("sporty_today", cmd_sporty_today))
     app.add_handler(CommandHandler("sporty_history", cmd_sporty_history))
     app.add_handler(CallbackQueryHandler(button_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_plain_text))
@@ -1498,7 +1553,7 @@ def main():
             ],
             BotCommand("sporty_rollover", "Start rollover — /sporty_rollover [odds] [days]"),
             BotCommand("sporty_stop", "Stop active rollover"),
-            BotCommand("sporty_login", "Login to SportyBet (visible browser)"),
+            BotCommand("sporty_today", "All booking codes generated today"),
             BotCommand("sporty_history", "SportyBet pick track record"),
         ])
 

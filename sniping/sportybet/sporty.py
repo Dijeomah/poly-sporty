@@ -873,8 +873,9 @@ class PredictionEngine:
 class SportyBetBooker:
     """Books bets on SportyBet Nigeria via direct API calls.
 
-    Uses session cookies from a Playwright login (sporty_discover.py)
-    to authenticate against SportyBet's internal API.
+    Listing events and creating booking codes both work without a SportyBet
+    login, so requests are anonymous and users never need to connect an
+    account. Cookies from a saved login are only a fallback for booking.
 
     Key API:
       POST /api/ng/orders/share → creates booking code from selections
@@ -940,10 +941,9 @@ class SportyBetBooker:
         except Exception as e:
             logger.warning(f"Error loading SportyBet session: {e}")
 
-    def _headers(self) -> dict:
-        """Build request headers with session cookies."""
-        cookie_str = "; ".join(f"{k}={v}" for k, v in self._cookies.items())
-        return {
+    def _headers(self, with_cookies: bool = False) -> dict:
+        """Build request headers, anonymous unless with_cookies is set."""
+        headers = {
             "User-Agent": (
                 "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
                 "AppleWebKit/605.1.15 (KHTML, like Gecko) "
@@ -952,44 +952,10 @@ class SportyBetBooker:
             "Accept": "application/json",
             "Content-Type": "application/json",
             "Referer": "https://www.sportybet.com/ng/m/sports",
-            "Cookie": cookie_str,
         }
-
-    async def verify_session(self) -> bool:
-        """Check if the saved session can still create booking codes.
-
-        Uses the events endpoint (which is more permissive than account info)
-        to verify that the session cookies are still accepted.
-        """
-        if not self._logged_in:
-            return False
-
-        try:
-            # Test with events endpoint — it requires auth but is more lenient
-            # than /patron/account/info (which requires full accessToken validity)
-            url = f"{self.API_BASE}/factsCenter/wapConfigurableEventsByOrder"
-            body = {
-                "productId": 3,
-                "sportId": "sr:sport:1",
-                "order": 0,
-                "pageNum": 1,
-                "pageSize": 1,
-                "userId": self._user_id,
-            }
-            async with aiohttp.ClientSession() as session:
-                async with session.post(url, headers=self._headers(), json=body,
-                                        timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        if data.get("bizCode") == 10000:
-                            logger.info("SportyBet session is valid")
-                            return True
-            self._logged_in = False
-            logger.warning("SportyBet session expired")
-            return False
-        except Exception as e:
-            logger.warning(f"Session verification failed: {e}")
-            return False
+        if with_cookies and self._cookies:
+            headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self._cookies.items())
+        return headers
 
     async def get_all_events(self, sport_id: str = "sr:sport:1",
                              page_size: int = 100) -> list[dict]:
@@ -1019,7 +985,7 @@ class SportyBetBooker:
                 "order": 0,
                 "pageNum": 1,
                 "pageSize": page_size,
-                "userId": self._user_id,
+                "userId": "",
                 "withTwoUpMarket": True,
                 "withOneUpMarket": True,
             }
@@ -1515,30 +1481,30 @@ class SportyBetBooker:
         Returns:
             Booking code string (e.g. "XYJEHH") or None
         """
-        if not self._logged_in:
-            logger.error("Cannot create booking code: not logged in")
-            return None
+        code = await self._share_selections(selections)
+        if not code and self._logged_in:
+            logger.info("Anonymous booking failed, retrying with saved login")
+            code = await self._share_selections(selections, with_cookies=True)
+        return code
 
+    async def _share_selections(self, selections: list[dict],
+                                with_cookies: bool = False) -> Optional[str]:
+        """One POST to /orders/share. Returns the booking code or None."""
         try:
-            url = f"{self.API_BASE}/orders/share"
-            body = {"selections": selections}
-
             async with aiohttp.ClientSession() as session:
-                async with session.post(url, headers=self._headers(), json=body,
+                async with session.post(f"{self.API_BASE}/orders/share",
+                                        headers=self._headers(with_cookies),
+                                        json={"selections": selections},
                                         timeout=aiohttp.ClientTimeout(total=15)) as resp:
                     data = await resp.json()
 
-                    if data.get("bizCode") == 10000:
-                        result = data.get("data", {})
-                        code = result.get("shareCode", "")
-                        share_url = result.get("shareURL", "")
-                        logger.info(f"Booking code created: {code} ({share_url})")
-                        return code
-                    else:
-                        msg = data.get("message", "Unknown error")
-                        logger.error(f"Booking code creation failed: {msg}")
-                        return None
-
+            if data.get("bizCode") != 10000:
+                logger.error(f"Booking code creation failed: {data.get('message', 'Unknown error')}")
+                return None
+            result = data.get("data") or {}
+            code = result.get("shareCode") or None
+            logger.info(f"Booking code created: {code} ({result.get('shareURL', '')})")
+            return code
         except Exception as e:
             logger.error(f"Error creating booking code: {e}")
             return None
@@ -1569,29 +1535,6 @@ class SportyBetBooker:
             )
         summary = "\n".join(summary_lines)
         all_total_odds = total_odds  # Odds for all requested legs
-
-        if not self._logged_in:
-            return BookingResult(
-                success=False,
-                total_odds=round(total_odds, 2),
-                num_selections=len(selections),
-                selections_summary=summary,
-                error=(
-                    "Not logged in to SportyBet. "
-                    "Run: python3 sporty_discover.py (one-time login to save session)"
-                ),
-            )
-
-        # Verify session is still valid
-        if not await self.verify_session():
-            self._logged_in = False
-            return BookingResult(
-                success=False,
-                total_odds=round(total_odds, 2),
-                num_selections=len(selections),
-                selections_summary=summary,
-                error="SportyBet session expired. Run sporty_discover.py to re-login.",
-            )
 
         # Pre-fetch events for all sports needed (avoids repeated API calls)
         needed_sports = set()
@@ -1951,7 +1894,6 @@ class SportyBot:
         self.rollover: Optional[RolloverPlan] = None
         self._rollover_task: Optional[asyncio.Task] = None
         self._notify_callback = None
-        self._was_session_valid = self.booker.is_logged_in
 
     def set_notify_callback(self, callback):
         """Set async callback for Telegram notifications."""
@@ -1974,9 +1916,7 @@ class SportyBot:
         lines.append(f"Odds API: {odds_status}")
         lines.append(f"API-Football: {football_status}")
 
-        # SportyBet session
-        session_status = "active" if self.booker.is_logged_in else "not logged in"
-        lines.append(f"SportyBet session: {session_status}")
+        lines.append("Booking codes: ready (no SportyBet login needed)")
 
         # Rollover status
         if self.rollover and self.rollover.active:
@@ -2397,20 +2337,6 @@ class SportyBot:
 
             await self._notify(f"Accumulator ready:\n{summary}\n\nBooking on SportyBet...")
 
-            if not self.booker.is_logged_in:
-                return BookingResult(
-                    success=False, total_odds=round(current_odds, 2),
-                    num_selections=len(api_selections), selections_summary=summary,
-                    error="Not logged in to SportyBet. Run: python3 sporty_discover.py",
-                )
-            if not await self.booker.verify_session():
-                self.booker._logged_in = False
-                return BookingResult(
-                    success=False, total_odds=round(current_odds, 2),
-                    num_selections=len(api_selections), selections_summary=summary,
-                    error="SportyBet session expired. Run sporty_discover.py to re-login.",
-                )
-
             code = await self.booker.create_booking_code(api_selections)
 
             if code:
@@ -2622,57 +2548,56 @@ class SportyBot:
                 )
 
             # Step 2: Pre-fetch SportyBet events and filter to bookable only
-            if self.booker.is_logged_in:
-                await self._notify("Checking game availability on SportyBet...")
+            await self._notify("Checking game availability on SportyBet...")
 
-                # Gather all sport IDs needed
-                needed_sports = set()
-                for sel in selections:
-                    sport = sel.game.sport or "soccer"
-                    sport_id = self.booker.SPORT_IDS.get(sport)
-                    if sport_id is None:
-                        logger.warning(f"No SportyBet sport-id mapping for '{sport}' — "
-                                        f"{sel.game.home_team} vs {sel.game.away_team} can't be matched")
-                        continue
-                    needed_sports.add(sport_id)
+            # Gather all sport IDs needed
+            needed_sports = set()
+            for sel in selections:
+                sport = sel.game.sport or "soccer"
+                sport_id = self.booker.SPORT_IDS.get(sport)
+                if sport_id is None:
+                    logger.warning(f"No SportyBet sport-id mapping for '{sport}' — "
+                                    f"{sel.game.home_team} vs {sel.game.away_team} can't be matched")
+                    continue
+                needed_sports.add(sport_id)
 
-                # Pre-fetch all events
-                all_sporty_events = []
-                for sport_id in needed_sports:
-                    events = await self.booker.get_all_events(sport_id)
-                    all_sporty_events.extend(events)
+            # Pre-fetch all events
+            all_sporty_events = []
+            for sport_id in needed_sports:
+                events = await self.booker.get_all_events(sport_id)
+                all_sporty_events.extend(events)
 
-                logger.info(f"Pre-fetched {len(all_sporty_events)} SportyBet events "
-                           f"for filtering")
+            logger.info(f"Pre-fetched {len(all_sporty_events)} SportyBet events "
+                       f"for filtering")
 
-                # Filter: only keep selections with a confident, unambiguous
-                # match on SportyBet (best-scoring event, not first fuzzy hit)
-                bookable = []
-                for sel in selections:
-                    event = self.booker._best_matching_event(
-                        sel.game.home_team, sel.game.away_team,
-                        sel.game.commence_time, all_sporty_events,
-                    )
-                    if event is not None:
-                        bookable.append(sel)
+            # Filter: only keep selections with a confident, unambiguous
+            # match on SportyBet (best-scoring event, not first fuzzy hit)
+            bookable = []
+            for sel in selections:
+                event = self.booker._best_matching_event(
+                    sel.game.home_team, sel.game.away_team,
+                    sel.game.commence_time, all_sporty_events,
+                )
+                if event is not None:
+                    bookable.append(sel)
 
-                skipped = len(selections) - len(bookable)
-                if skipped:
-                    logger.info(f"Filtered {skipped} games not on SportyBet, "
-                               f"{len(bookable)} remaining")
+            skipped = len(selections) - len(bookable)
+            if skipped:
+                logger.info(f"Filtered {skipped} games not on SportyBet, "
+                           f"{len(bookable)} remaining")
 
-                # Rebuild accumulator from bookable games only
-                selections = []
-                current_odds = 1.0
-                for sel in bookable:
-                    if len(selections) >= settings.sporty_max_legs:
-                        break
-                    if current_odds >= target_odds:
-                        break
-                    if sel.odds < 1.05:
-                        continue
-                    selections.append(sel)
-                    current_odds *= sel.odds
+            # Rebuild accumulator from bookable games only
+            selections = []
+            current_odds = 1.0
+            for sel in bookable:
+                if len(selections) >= settings.sporty_max_legs:
+                    break
+                if current_odds >= target_odds:
+                    break
+                if sel.odds < 1.05:
+                    continue
+                selections.append(sel)
+                current_odds *= sel.odds
 
             if not selections:
                 return BookingResult(
@@ -2945,23 +2870,6 @@ class SportyBot:
         if self._rollover_task and not self._rollover_task.done():
             self._rollover_task.cancel()
 
-    async def check_session_health(self):
-        """Check SportyBet session validity; notify only on a fresh expiry.
-
-        Without this, session expiry is only discovered reactively — buried
-        in a BookingResult.error the next time a pick tries to book — which
-        can mean days of a silently-broken rollover before anyone notices.
-        """
-        if not self.booker.is_logged_in:
-            return
-        valid = await self.booker.verify_session()
-        if not valid and self._was_session_valid:
-            await self._notify(
-                "SportyBet session has expired.\n"
-                "Run /sporty_login to log back in — auto-booking is paused until then."
-            )
-        self._was_session_valid = valid
-
     @staticmethod
     def _grade_pick(pick_kind: str, pick_side: str, result: dict) -> Optional[bool]:
         """Decide win/loss for a settled fixture given the pick's classification.
@@ -3120,15 +3028,12 @@ class SportyBotManager:
         return list(self._bots.values())
 
     async def run_periodic_maintenance(self):
-        """Background loop: per-user session health checks + one shared
-        pick-settlement pass, every 6h. Settlement is user-agnostic (it
+        """Background loop: one shared pick-settlement pass, every 6h. Settlement is user-agnostic (it
         grades every unsettled pick regardless of who placed it), so it
         only needs to run once per cycle via any single bot's shared engine.
         """
         while True:
             try:
-                for bot in self.all_bots():
-                    await bot.check_session_health()
                 if self._bots:
                     await next(iter(self._bots.values())).settle_picks()
             except Exception as e:

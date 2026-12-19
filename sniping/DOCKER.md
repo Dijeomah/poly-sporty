@@ -23,14 +23,17 @@ docker compose logs -f       # same log lines you'd see running bot.py directly
 
 ## Logging in to SportyBet (CAPTCHA/2FA)
 
+**Optional, owner only.** Booking codes are created without a login; a saved
+session is only a fallback.
+
 SportyBet blocks headless login (Cloudflare + reCAPTCHA), so this needs a
 human to see the browser. The container runs a virtual display (Xvfb) and
 exposes it over VNC:
 
 1. Open `http://<host>:6080/vnc.html` in a browser, enter `VNC_PASSWORD`.
    (Or point a native VNC client at `<host>:5900` instead.)
-2. From Telegram, send `/sporty_login <phone> <password>` (or, as the bot
-   owner, `/sporty_login` with no args to use the `.env` credentials).
+2. From Telegram, send `/sporty_login` (uses the `.env` credentials) or
+   `/sporty_login <phone> <password>`.
 3. The Chromium window Playwright opens appears in that noVNC tab — solve
    the CAPTCHA/2FA there same as you would on a real screen. If SportyBet
    asks for a 2FA code, the bot will also message you on Telegram asking

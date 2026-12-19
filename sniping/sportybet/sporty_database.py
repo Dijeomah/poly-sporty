@@ -231,6 +231,37 @@ async def get_history_stats(telegram_user_id) -> dict:
         }
 
 
+async def get_todays_codes() -> list[dict]:
+    """Every user's booking codes generated today (Nigerian time, UTC+1),
+    newest first, each with its legs. Deliberately carries no user ids: this
+    list is shown to everyone."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            """SELECT booking_code, fixture_id, home_team, away_team, selection, odds,
+                      commence_time, placed_at
+               FROM sporty_picks
+               WHERE booking_code != ''
+               AND date(placed_at, 'unixepoch', '+1 hour') = date('now', '+1 hour')
+               ORDER BY placed_at DESC, id DESC"""
+        )
+        rows = await cursor.fetchall()
+
+    tickets: dict[str, dict] = {}
+    for r in rows:
+        t = tickets.setdefault(r["booking_code"], {
+            "code": r["booking_code"], "placed_at": r["placed_at"],
+            "total_odds": 1.0, "legs": [],
+        })
+        # Identical tickets from different users share one SportyBet code, so
+        # the same leg can be logged more than once.
+        if any(leg["fixture_id"] == r["fixture_id"] for leg in t["legs"]):
+            continue
+        t["total_odds"] *= r["odds"]
+        t["legs"].insert(0, dict(r))
+    return list(tickets.values())
+
+
 # ── Daily accumulator-regeneration limit ─────────────────────────────────────
 
 async def get_todays_run_count(telegram_user_id) -> int:
