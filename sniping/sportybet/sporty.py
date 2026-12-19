@@ -877,6 +877,10 @@ class PredictionEngine:
 #   GET  /patron/account/info → verify logged in
 #   GET  /pocket/v1/wallet/assetsInfo → wallet balance
 
+class SportyBetUnavailable(Exception):
+    """SportyBet refused or failed a request, as opposed to having no games."""
+
+
 class SportyBetBooker:
     """Books bets on SportyBet Nigeria via direct API calls.
 
@@ -889,6 +893,20 @@ class SportyBetBooker:
     """
 
     API_BASE = "https://www.sportybet.com/api/ng"
+
+    # Shared by every user's booker: SportyBet sees all of them as one server,
+    # and answers 202 with no data when it thinks traffic is too automated. So
+    # requests go out one at a time, spaced apart, and game lists are reused.
+    REQUEST_GAP_SEC = 0.75
+    RETRY_DELAYS_SEC = (5, 20)
+    COOLDOWN_SEC = 120          # after the retries fail, leave SportyBet alone
+    EVENTS_TTL_SEC = 300
+    EVENTS_STALE_MAX_SEC = 1800  # oldest list worth using if SportyBet refuses
+    _events_cache: dict = {}     # sport_id -> (timestamp, events)
+    _events_locks: dict = {}     # sport_id -> Lock, one fetch per sport at a time
+    _request_lock = asyncio.Lock()
+    _last_request_at = 0.0
+    _cooldown_until = 0.0
     SESSIONS_DIR = os.path.join(os.path.dirname(__file__), "sessions")
 
     # SportyBet sport IDs (sr:sport:X) — verified against the live
@@ -921,8 +939,6 @@ class SportyBetBooker:
         self._cookies: dict = {}
         self._logged_in = False
         self._user_id = ""
-        self._events_cache: dict = {}  # sport_id -> (timestamp, events)
-        self._events_cache_ttl = 300   # 5 minutes
         self._load_session()
 
     def _load_session(self):
@@ -964,11 +980,52 @@ class SportyBetBooker:
             headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self._cookies.items())
         return headers
 
+    async def _post(self, path: str, body: dict, with_cookies: bool = False) -> dict:
+        """POST to SportyBet's API, paced and retried. Returns the decoded JSON.
+
+        Raises SportyBetUnavailable if SportyBet keeps refusing.
+        """
+        shared = SportyBetBooker
+        reason = ""
+        for delay in (*self.RETRY_DELAYS_SEC, None):
+            if time.time() < shared._cooldown_until:
+                reason = reason or "cooling down after earlier refusals"
+                break
+            async with shared._request_lock:
+                wait = shared._last_request_at + self.REQUEST_GAP_SEC - time.time()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                try:
+                    async with aiohttp.ClientSession() as session:
+                        async with session.post(
+                            f"{self.API_BASE}{path}", headers=self._headers(with_cookies),
+                            json=body, timeout=aiohttp.ClientTimeout(total=20),
+                        ) as resp:
+                            if resp.status == 200:
+                                return await resp.json()
+                            reason = f"status {resp.status}"
+                            waf = resp.headers.get("x-amzn-waf-action")
+                            if waf:
+                                reason += f", {waf}"
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+                    reason = f"{type(e).__name__} {e}".strip()
+                finally:
+                    shared._last_request_at = time.time()
+            logger.warning(f"SportyBet refused {path}: {reason}")
+            if delay is None:
+                shared._cooldown_until = time.time() + self.COOLDOWN_SEC
+            else:
+                await asyncio.sleep(delay)
+        raise SportyBetUnavailable(
+            f"SportyBet isn't accepting the bot's requests right now ({reason}). "
+            "Try again in a few minutes."
+        )
+
     async def get_all_events(self, sport_id: str = "sr:sport:1",
                              page_size: int = 100) -> list[dict]:
         """Get ALL upcoming events from SportyBet with full market data.
 
-        Results are cached for 5 minutes to avoid repeated API calls.
+        Results are cached for 5 minutes and shared by all users.
 
         Args:
             sport_id: SportyBet sport ID (e.g. "sr:sport:1" for football)
@@ -976,70 +1033,51 @@ class SportyBetBooker:
 
         Returns:
             List of event dicts with eventId, homeTeamName, awayTeamName, markets
+
+        Raises:
+            SportyBetUnavailable: refused, with no recent list to fall back on
         """
-        # Check cache
-        cached = self._events_cache.get(sport_id)
-        if cached:
-            ts, events = cached
-            if (time.time() - ts) < self._events_cache_ttl:
+        async with self._events_locks.setdefault(sport_id, asyncio.Lock()):
+            fetched_at, events = self._events_cache.get(sport_id, (0.0, []))
+            age = time.time() - fetched_at
+            if age < self.EVENTS_TTL_SEC:
                 return events
+            try:
+                events = await self._fetch_events(sport_id, page_size)
+            except SportyBetUnavailable:
+                if age < self.EVENTS_STALE_MAX_SEC:
+                    logger.warning(f"Using the {age / 60:.0f} min old event list for {sport_id}")
+                    return events
+                raise
+            self._events_cache[sport_id] = (time.time(), events)
+            return events
 
-        try:
-            url = f"{self.API_BASE}/factsCenter/wapConfigurableEventsByOrder"
-            body = {
-                "productId": 3,
-                "sportId": sport_id,
-                "order": 0,
-                "pageNum": 1,
-                "pageSize": page_size,
-                "userId": "",
-                "withTwoUpMarket": True,
-                "withOneUpMarket": True,
-            }
-
-            all_events = []
-            async with aiohttp.ClientSession() as session:
-                # Fetch first page
-                async with session.post(url, headers=self._headers(), json=body,
-                                        timeout=aiohttp.ClientTimeout(total=20)) as resp:
-                    if resp.status != 200:
-                        logger.error(f"SportyBet events API error: {resp.status}")
-                        return []
-                    data = await resp.json()
-                    d = data.get("data", {})
-
-                    # Events are nested inside tournaments
-                    tournaments = d.get("tournaments", [])
-                    for t in tournaments:
-                        events = t.get("events", [])
-                        all_events.extend(events)
-
-                    more = d.get("moreEvents", False)
-
-                # Fetch additional pages if needed
-                page = 2
-                while more and page <= 5:  # Cap at 5 pages (500 events)
-                    body["pageNum"] = page
-                    async with session.post(url, headers=self._headers(), json=body,
-                                            timeout=aiohttp.ClientTimeout(total=20)) as resp:
-                        if resp.status != 200:
-                            break
-                        data = await resp.json()
-                        d = data.get("data", {})
-                        tournaments = d.get("tournaments", [])
-                        for t in tournaments:
-                            all_events.extend(t.get("events", []))
-                        more = d.get("moreEvents", False)
-                    page += 1
-                    await asyncio.sleep(0.3)
-
-            logger.info(f"Fetched {len(all_events)} events from SportyBet ({sport_id})")
-            self._events_cache[sport_id] = (time.time(), all_events)
-            return all_events
-
-        except Exception as e:
-            logger.error(f"Error fetching SportyBet events: {e}")
-            return []
+    async def _fetch_events(self, sport_id: str, page_size: int) -> list[dict]:
+        all_events = []
+        for page in range(1, 6):  # Cap at 5 pages (500 events)
+            try:
+                data = await self._post("/factsCenter/wapConfigurableEventsByOrder", {
+                    "productId": 3,
+                    "sportId": sport_id,
+                    "order": 0,
+                    "pageNum": page,
+                    "pageSize": page_size,
+                    "userId": "",
+                    "withTwoUpMarket": True,
+                    "withOneUpMarket": True,
+                })
+            except SportyBetUnavailable:
+                if all_events:
+                    break  # the pages already fetched are still usable
+                raise
+            d = data.get("data") or {}
+            # Events are nested inside tournaments
+            for t in d.get("tournaments") or []:
+                all_events.extend(t.get("events") or [])
+            if not d.get("moreEvents"):
+                break
+        logger.info(f"Fetched {len(all_events)} events from SportyBet ({sport_id})")
+        return all_events
 
     async def find_event(self, home_team: str, away_team: str,
                           sport: str = "soccer", commence_time: str = "") -> Optional[dict]:
@@ -1498,23 +1536,17 @@ class SportyBetBooker:
                                 with_cookies: bool = False) -> Optional[str]:
         """One POST to /orders/share. Returns the booking code or None."""
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.post(f"{self.API_BASE}/orders/share",
-                                        headers=self._headers(with_cookies),
-                                        json={"selections": selections},
-                                        timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                    data = await resp.json()
-
-            if data.get("bizCode") != 10000:
-                logger.error(f"Booking code creation failed: {data.get('message', 'Unknown error')}")
-                return None
-            result = data.get("data") or {}
-            code = result.get("shareCode") or None
-            logger.info(f"Booking code created: {code} ({result.get('shareURL', '')})")
-            return code
-        except Exception as e:
+            data = await self._post("/orders/share", {"selections": selections}, with_cookies)
+        except SportyBetUnavailable as e:
             logger.error(f"Error creating booking code: {e}")
             return None
+        if data.get("bizCode") != 10000:
+            logger.error(f"Booking code creation failed: {data.get('message', 'Unknown error')}")
+            return None
+        result = data.get("data") or {}
+        code = result.get("shareCode") or None
+        logger.info(f"Booking code created: {code} ({result.get('shareURL', '')})")
+        return code
 
     async def book_selections(self, selections: list[BetSelection]) -> BookingResult:
         """Create a booking code for the given selections via direct API.
@@ -1558,7 +1590,6 @@ class SportyBetBooker:
         for sport_id in needed_sports:
             events = await self.get_all_events(sport_id)
             all_sporty_events.extend(events)
-            await asyncio.sleep(0.3)
 
         logger.info(f"Pre-fetched {len(all_sporty_events)} SportyBet events "
                      f"across {len(needed_sports)} sports")
@@ -1982,7 +2013,12 @@ class SportyBot:
                 continue
             seen_sport_ids.add(sport_id)
 
-            events = await self.booker.get_all_events(sport_id)
+            try:
+                events = await self.booker.get_all_events(sport_id)
+            except SportyBetUnavailable:
+                if candidates:
+                    break  # build from the sports already fetched
+                raise
             for event in events:
                 # Skip simulated/virtual fixtures (SportyBet's "Simulated
                 # Reality League" — confirmed present across soccer, tennis,
