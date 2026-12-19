@@ -41,8 +41,9 @@ SportyBet blocks headless login (Cloudflare + reCAPTCHA), so this needs a
 human to see the browser. The container runs a virtual display (Xvfb) and
 exposes it over VNC:
 
-1. Open `http://<host>:6080/vnc.html` in a browser, enter `VNC_PASSWORD`.
-   (Or point a native VNC client at `<host>:5900` instead.)
+1. The VNC ports only listen on the server itself, so open an SSH tunnel from
+   your computer: `ssh -L 6080:localhost:6080 <user>@<host>`. Then open
+   `http://localhost:6080/vnc.html` and enter `VNC_PASSWORD`.
 2. From Telegram, send `/sporty_login` (uses the `.env` credentials) or
    `/sporty_login <phone> <password>`.
 3. The Chromium window Playwright opens appears in that noVNC tab — solve
