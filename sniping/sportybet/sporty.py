@@ -1914,7 +1914,7 @@ class SportyBot:
     async def _notify(self, message: str):
         if self._notify_callback:
             try:
-                await self._notify_callback(message)
+                await self._notify_callback(fit_message(message))
             except Exception as e:
                 logger.error(f"Notification failed: {e}")
 
@@ -3047,6 +3047,16 @@ class SportyBot:
             except Exception as e:
                 logger.error(f"Error settling pick {pick['id']}: {e}")
 
+
+
+def fit_message(text: str, limit: int = 3500) -> str:
+    """Shorten text for Telegram, which rejects messages over 4096 characters.
+    Cuts the middle, because totals and the booking code come last."""
+    if len(text) <= limit:
+        return text
+    cut = "\n\n[... some games not shown. The booking code includes them all ...]\n\n"
+    tail = 500
+    return text[:limit - tail - len(cut)] + cut + text[-tail:]
 
 
 # ── Multi-user manager ───────────────────────────────────────────────────────

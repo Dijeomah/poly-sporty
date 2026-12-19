@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from functools import wraps
 from logging.handlers import TimedRotatingFileHandler
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import NetworkError, TimedOut
+from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -25,8 +25,8 @@ from trader import buy_token, sell_token, get_token_price_sol
 from monitor import start_monitor, stop_monitor
 from listener import start_listener, stop_listener
 from btc_arb import btc_arb
-from sportybet.sporty import sporty_bot_manager, LEAGUE_PRESETS
-from sportybet import sporty_database as spdb
+from sportybet.sporty import sporty_bot_manager, LEAGUE_PRESETS, fit_message
+from sportybet import claude_analyst, sporty_database as spdb
 
 # Console plus a daily file: logs/bot.log is today's, and at midnight it is
 # renamed to logs/bot.log.YYYY-MM-DD. Files older than 30 days are deleted.
@@ -73,6 +73,11 @@ async def tg_retry(coro_factory, retries: int = 3, base_delay: float = 2.0):
     for attempt in range(retries):
         try:
             return await coro_factory()
+        except BadRequest as e:
+            # A NetworkError subclass, but Telegram rejected the request
+            # itself, so sending it again can't help.
+            logger.error(f"Telegram rejected a message: {e}")
+            return None
         except (TimedOut, NetworkError) as e:
             last_exc = e
             logger.warning(f"Telegram call failed (attempt {attempt + 1}/{retries}): {e}")
@@ -89,13 +94,18 @@ async def error_handler(update, context: ContextTypes.DEFAULT_TYPE):
     best-effort lets the user know something went wrong instead of leaving
     them with silence.
     """
+    if isinstance(context.error, BadRequest) and "not modified" in str(context.error).lower():
+        return  # e.g. Refresh tapped when nothing changed
+
     logger.error(f"Unhandled exception while processing update: {context.error}", exc_info=context.error)
 
     if isinstance(update, Update) and update.effective_chat:
+        text = "Something went wrong processing that — please try again."
+        if update.effective_user and update.effective_user.id == ALLOWED_USER_ID:
+            text += f"\n\nReason: {type(context.error).__name__}: {str(context.error)[:500]}"
         try:
             await tg_retry(lambda: context.bot.send_message(
-                update.effective_chat.id,
-                "Something went wrong processing that — please try again.",
+                update.effective_chat.id, text,
             ), retries=2)
         except Exception:
             pass  # don't let a failed error-notification raise another error
@@ -641,6 +651,8 @@ def _sporty_keyboard(sbot, with_refresh: bool = False) -> InlineKeyboardMarkup:
             InlineKeyboardButton("History", callback_data="act_sporty_history"),
         ],
     ]
+    if sbot.user_key == str(ALLOWED_USER_ID):
+        rows.append([InlineKeyboardButton("Claude Status", callback_data="act_sporty_claude")])
     if with_refresh:
         rows.append([InlineKeyboardButton("Refresh", callback_data="nav_sporty")])
     rows.append(_back_button())
@@ -651,12 +663,12 @@ def _acca_result_text(result, title: str = "Accumulator") -> str:
     if result.success:
         return (
             f"{title} BOOKED!\n\n"
-            f"{result.selections_summary}\n\n"
+            f"{fit_message(result.selections_summary)}\n\n"
             f"Booking Code: {result.booking_code}"
         )
     text = f"{title} Result:\n\n"
     if result.selections_summary:
-        text += f"{result.selections_summary}\n\n"
+        text += f"{fit_message(result.selections_summary)}\n\n"
     if result.error:
         text += f"Note: {result.error}"
     return text
@@ -700,7 +712,7 @@ async def cmd_sporty_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if result.success:
         await tg_retry(lambda: msg.edit_text(
             f"Daily Pick BOOKED!\n\n"
-            f"{result.selections_summary}\n\n"
+            f"{fit_message(result.selections_summary)}\n\n"
             f"Booking Code: {result.booking_code}\n"
             f"Use code on sportybet.com.ng",
             reply_markup=InlineKeyboardMarkup([_back_button()]),
@@ -708,7 +720,7 @@ async def cmd_sporty_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         text = f"Daily Pick Result:\n\n"
         if result.selections_summary:
-            text += f"{result.selections_summary}\n\n"
+            text += f"{fit_message(result.selections_summary)}\n\n"
         if result.error:
             text += f"Note: {result.error}"
         await tg_retry(lambda: msg.edit_text(text, reply_markup=InlineKeyboardMarkup([_back_button()])))
@@ -750,14 +762,14 @@ async def cmd_sporty_acca(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if result.success:
         await tg_retry(lambda: msg.edit_text(
             f"Accumulator BOOKED!\n\n"
-            f"{result.selections_summary}\n\n"
+            f"{fit_message(result.selections_summary)}\n\n"
             f"Booking Code: {result.booking_code}",
             reply_markup=InlineKeyboardMarkup([_back_button()]),
         ))
     else:
         text = f"Accumulator Result:\n\n"
         if result.selections_summary:
-            text += f"{result.selections_summary}\n\n"
+            text += f"{fit_message(result.selections_summary)}\n\n"
         if result.error:
             text += f"Note: {result.error}"
         await tg_retry(lambda: msg.edit_text(text, reply_markup=InlineKeyboardMarkup([_back_button()])))
@@ -1009,6 +1021,47 @@ async def cmd_sporty_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def _claude_status_text() -> str:
+    """Check the Claude connection and say what to do if it's broken."""
+    state, detail = await claude_analyst.check_status()
+    fallback = "\n\nUntil then, picks still work but use odds only, without Claude's analysis."
+    if state == "ok":
+        text = "Claude: CONNECTED" + (f"\nModel: {detail}" if detail else "")
+        if not settings.sporty_claude_enabled:
+            text += "\n\nNote: Claude analysis is turned off in config.py, so picks don't use it."
+        return text
+    if state == "needs_login":
+        return (
+            "Claude: NEEDS RELOGIN\n"
+            f"Reason: {detail}\n\n"
+            "To fix:\n"
+            "1. On your own computer, run: claude setup-token\n"
+            "2. Put the new token in sniping/.env on the server as CLAUDE_CODE_OAUTH_TOKEN=...\n"
+            "3. On the server, in the sniping folder, run: docker compose up -d\n\n"
+            "Don't send the token in this chat." + fallback
+        )
+    if state == "limit":
+        return (
+            f"Claude: USAGE LIMIT REACHED\nReason: {detail}\n\n"
+            "The login is fine. Wait for the limit to reset." + fallback
+        )
+    if state == "not_installed":
+        return "Claude: NOT INSTALLED\nThe claude command isn't available where the bot runs." + fallback
+    if state == "timeout":
+        return "Claude: NO RESPONSE\nThe check timed out. Try again in a few minutes." + fallback
+    return f"Claude: ERROR\nReason: {detail or 'unknown'}\n\nTry again in a few minutes." + fallback
+
+
+@owner_only
+async def cmd_claude_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Check whether Claude is connected or needs a new login."""
+    msg = await update.message.reply_text("Checking Claude...")
+    text = await _claude_status_text()
+    await tg_retry(lambda: msg.edit_text(
+        text, reply_markup=InlineKeyboardMarkup([_back_button()]),
+    ))
+
+
 async def cmd_sporty_history(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Show win/loss track record for past SportyBet picks."""
     text = await _sporty_history_text(update.effective_user.id)
@@ -1031,7 +1084,12 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("Unauthorized.")
         return
 
-    await query.answer()
+    try:
+        await query.answer()
+    except BadRequest as e:
+        # The tap waited too long (bot busy or restarting). Answering only
+        # stops the button's spinner, so carry on with the action.
+        logger.warning(f"Could not answer button tap: {e}")
     sbot = sporty_bot_manager.get(query.from_user.id) if is_sporty_button else None
 
     # ── Navigation: Main Menu ────────────────────────────────────────────
@@ -1291,13 +1349,13 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if result.success:
             text = (
                 f"Daily Pick BOOKED!\n\n"
-                f"{result.selections_summary}\n\n"
+                f"{fit_message(result.selections_summary)}\n\n"
                 f"Booking Code: {result.booking_code}"
             )
         else:
             text = f"Daily Pick Result:\n\n"
             if result.selections_summary:
-                text += f"{result.selections_summary}\n\n"
+                text += f"{fit_message(result.selections_summary)}\n\n"
             if result.error:
                 text += f"Note: {result.error}"
 
@@ -1323,13 +1381,13 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if result.success:
             text = (
                 f"Accumulator BOOKED!\n\n"
-                f"{result.selections_summary}\n\n"
+                f"{fit_message(result.selections_summary)}\n\n"
                 f"Booking Code: {result.booking_code}"
             )
         else:
             text = f"Accumulator Result:\n\n"
             if result.selections_summary:
-                text += f"{result.selections_summary}\n\n"
+                text += f"{fit_message(result.selections_summary)}\n\n"
             if result.error:
                 text += f"Note: {result.error}"
 
@@ -1456,6 +1514,19 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ]),
             )
 
+    elif data == "act_sporty_claude":
+        if not _check_callback_auth(query):
+            return
+        await query.edit_message_text("Checking Claude...")
+        text = await _claude_status_text()
+        await tg_retry(lambda: query.edit_message_text(
+            text,
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("Check Again", callback_data="act_sporty_claude")],
+                [InlineKeyboardButton("Back to SportyBet", callback_data="nav_sporty")],
+            ]),
+        ))
+
     elif data == "act_sporty_today":
         await query.edit_message_text(
             await _sporty_today_text(),
@@ -1523,6 +1594,7 @@ def main():
     app.add_handler(CommandHandler("sporty_login", cmd_sporty_login, block=False))
     app.add_handler(CommandHandler("sporty_today", cmd_sporty_today, block=False))
     app.add_handler(CommandHandler("sporty_history", cmd_sporty_history, block=False))
+    app.add_handler(CommandHandler("claude_status", cmd_claude_status, block=False))
     app.add_handler(CallbackQueryHandler(button_callback, pattern=r"^(nav|act)_sporty", block=False))
     app.add_handler(CallbackQueryHandler(button_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_plain_text))
@@ -1573,6 +1645,7 @@ def main():
             BotCommand("sporty_stop", "Stop active rollover"),
             BotCommand("sporty_today", "All booking codes generated today"),
             BotCommand("sporty_history", "SportyBet pick track record"),
+            BotCommand("claude_status", "Check the Claude connection (owner)"),
         ])
 
         logger.info("Bot started. Monitor running. Commands registered.")

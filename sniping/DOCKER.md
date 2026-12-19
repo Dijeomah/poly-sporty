@@ -84,6 +84,10 @@ subscription (no API credits needed):
    docker compose exec sniping-bot claude -p "reply with OK"
    ```
 
+Later on, send `/claude_status` in Telegram (owner only) to see whether Claude
+is connected, needs a new token, or has hit its usage limit. Each check sends
+Claude one tiny prompt.
+
 If the CLI is missing, not logged in, or times out, the bot falls back to
 the old odds-only ranking rather than failing. Tunables in `config.py`
 (`BotSettings`): `sporty_claude_enabled`, `sporty_claude_research`,

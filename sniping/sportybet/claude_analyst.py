@@ -28,6 +28,7 @@ AGENT_PROMPT_FILE = os.path.join(os.path.dirname(__file__), "sportybet-agent.md"
 # analysis is well under one.
 RESEARCH_TIMEOUT_SEC = 900
 ODDS_ONLY_TIMEOUT_SEC = 240
+STATUS_TIMEOUT_SEC = 60
 RESEARCH_TOOLS = "WebSearch,WebFetch"
 # Optional override, e.g. CLAUDE_ANALYST_MODEL=opus — default is the CLI's own.
 MODEL = os.getenv("CLAUDE_ANALYST_MODEL", "")
@@ -40,6 +41,65 @@ _batch_slots = asyncio.Semaphore(MAX_CONCURRENT_BATCHES)
 def is_available() -> bool:
     """True if the `claude` CLI is on PATH — callers skip analysis otherwise."""
     return shutil.which("claude") is not None
+
+
+async def check_status() -> tuple[str, str]:
+    """Send Claude one tiny prompt to see whether picks can be analysed now.
+
+    `claude auth status` isn't enough: it doesn't prove that the server still
+    accepts the token. Returns (state, detail), state being one of "ok",
+    "not_installed", "needs_login", "limit", "timeout" or "error".
+    """
+    if not is_available():
+        return "not_installed", ""
+
+    args = [
+        "claude", "-p", "Reply with OK",
+        "--system-prompt", "Reply with OK and nothing else.",
+        "--output-format", "json",
+        "--tools", "",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+    ]
+    if MODEL:
+        args += ["--model", MODEL]
+
+    proc = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="sporty-claude-") as workdir:
+            proc = await asyncio.create_subprocess_exec(
+                *args, cwd=workdir,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=STATUS_TIMEOUT_SEC)
+    except asyncio.TimeoutError:
+        if proc and proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        return "timeout", ""
+    except Exception as e:
+        return "error", str(e)
+
+    try:
+        outer = json.loads(stdout.decode())
+    except json.JSONDecodeError:
+        outer = {}
+    if proc.returncode == 0 and outer and not outer.get("is_error"):
+        return "ok", ", ".join(outer.get("modelUsage") or {})
+
+    detail = str(outer.get("result") or (stderr or stdout).decode(errors="replace")).strip()[:300]
+    status = outer.get("api_error_status")
+    low = detail.lower()
+    if status == 401 or "not logged in" in low or "/login" in low or "authenticat" in low:
+        state = "needs_login"
+    elif status == 429 or "limit" in low:
+        state = "limit"
+    else:
+        state = "error"
+    logger.warning(f"Claude status check: {state} ({detail})")
+    return state, detail
 
 
 def _load_system_prompt() -> str:
