@@ -47,6 +47,13 @@ CREATE TABLE IF NOT EXISTS sporty_acca_runs (
     run_count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (telegram_user_id, run_date)
 );
+
+CREATE TABLE IF NOT EXISTS sporty_pick_runs (
+    telegram_user_id INTEGER NOT NULL,
+    run_date TEXT NOT NULL,
+    run_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (telegram_user_id, run_date)
+);
 """
 
 
@@ -292,6 +299,30 @@ async def increment_todays_run_count(telegram_user_id) -> int:
         )
         row = await cursor.fetchone()
         return row[0] if row else 1
+
+
+async def get_todays_pick_count(telegram_user_id) -> int:
+    """How many daily picks this user has requested today (UTC date)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "SELECT run_count FROM sporty_pick_runs WHERE telegram_user_id=? AND run_date=date('now')",
+            (int(telegram_user_id),),
+        )
+        row = await cursor.fetchone()
+        return row[0] if row else 0
+
+
+async def increment_todays_pick_count(telegram_user_id):
+    """Record one more daily-pick request for this user today."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """INSERT INTO sporty_pick_runs (telegram_user_id, run_date, run_count)
+               VALUES (?, date('now'), 1)
+               ON CONFLICT(telegram_user_id, run_date)
+               DO UPDATE SET run_count = run_count + 1""",
+            (int(telegram_user_id),),
+        )
+        await db.commit()
 
 
 async def get_todays_used_event_ids(telegram_user_id) -> set:

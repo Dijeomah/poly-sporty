@@ -19,3 +19,6 @@ positions.db
 # Dev-only artifacts not read by any runtime code path
 sportybet/sporty_api_map.json
 archive/
+
+logs/
+.sportybet_session.json

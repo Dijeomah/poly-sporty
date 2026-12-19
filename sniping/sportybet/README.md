@@ -46,7 +46,8 @@ bot retries with the owner's saved session on the owner's own tickets.
 
 ## What it actually does
 
-- `/sporty_pick [odds] [days]` — one single-game pick near the target odds
+- `/sporty_pick [odds] [days]` — one single-game pick near the target odds.
+  Capped at **5 per user per day**, vetoed picks included
 - `/sporty_acca [target] [days]` — an accumulator sourced **directly from
   SportyBet's own live event list** (not The Odds API), so every leg is
   already confirmed to exist and be bookable. Picks the safest verified

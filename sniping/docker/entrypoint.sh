@@ -27,9 +27,11 @@ websockify --web=/usr/share/novnc/ 6080 localhost:5900 &
 # (rather than bind-mounting each file individually) sidesteps the Docker
 # gotcha where mounting a not-yet-existing single *file* silently creates a
 # directory there instead.
-mkdir -p /data/sessions
+mkdir -p /data/sessions /data/logs
 rm -rf /app/sportybet/sessions
 ln -sfn /data/sessions /app/sportybet/sessions
+rm -rf /app/logs
+ln -sfn /data/logs /app/logs
 
 touch /data/sporty.db /data/sporty_cache.json /data/positions.db
 ln -sf /data/sporty.db /app/sportybet/sporty.db

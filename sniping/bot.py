@@ -2,8 +2,10 @@
 
 import asyncio
 import logging
+import os
 from datetime import datetime, timezone
 from functools import wraps
+from logging.handlers import TimedRotatingFileHandler
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import NetworkError, TimedOut
 from telegram.ext import (
@@ -26,10 +28,22 @@ from btc_arb import btc_arb
 from sportybet.sporty import sporty_bot_manager, LEAGUE_PRESETS
 from sportybet import sporty_database as spdb
 
+# Console plus a daily file: logs/bot.log is today's, and at midnight it is
+# renamed to logs/bot.log.YYYY-MM-DD. Files older than 30 days are deleted.
+LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+os.makedirs(LOG_DIR, exist_ok=True)
 logging.basicConfig(
     format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
     level=logging.INFO,
+    handlers=[
+        logging.StreamHandler(),
+        TimedRotatingFileHandler(
+            os.path.join(LOG_DIR, "bot.log"), when="midnight", backupCount=30, encoding="utf-8",
+        ),
+    ],
 )
+# httpx logs every request URL at INFO, and Telegram URLs contain the bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("snipe-bot")
 
 # Telegram user id -> Future awaiting their next plain-text reply, used to
@@ -1496,16 +1510,20 @@ def main():
     app.add_handler(CommandHandler("btc", cmd_btc))
     app.add_handler(CommandHandler("btc_start", cmd_btc_start))
     app.add_handler(CommandHandler("btc_stop", cmd_btc_stop))
-    app.add_handler(CommandHandler("sporty", cmd_sporty))
-    app.add_handler(CommandHandler("sporty_pick", cmd_sporty_pick))
-    app.add_handler(CommandHandler("sporty_acca", cmd_sporty_acca))
+    # SportyBet handlers use block=False so one user's multi-minute generation
+    # doesn't hold up everyone else. The owner's trading handlers stay
+    # sequential on purpose: a double-tapped buy or sell must not overlap.
+    app.add_handler(CommandHandler("sporty", cmd_sporty, block=False))
+    app.add_handler(CommandHandler("sporty_pick", cmd_sporty_pick, block=False))
+    app.add_handler(CommandHandler("sporty_acca", cmd_sporty_acca, block=False))
     for league_key in LEAGUE_PRESETS:
-        app.add_handler(CommandHandler(f"acca_{league_key}", _make_league_acca_cmd(league_key)))
-    app.add_handler(CommandHandler("sporty_rollover", cmd_sporty_rollover))
-    app.add_handler(CommandHandler("sporty_stop", cmd_sporty_stop))
-    app.add_handler(CommandHandler("sporty_login", cmd_sporty_login))
-    app.add_handler(CommandHandler("sporty_today", cmd_sporty_today))
-    app.add_handler(CommandHandler("sporty_history", cmd_sporty_history))
+        app.add_handler(CommandHandler(f"acca_{league_key}", _make_league_acca_cmd(league_key), block=False))
+    app.add_handler(CommandHandler("sporty_rollover", cmd_sporty_rollover, block=False))
+    app.add_handler(CommandHandler("sporty_stop", cmd_sporty_stop, block=False))
+    app.add_handler(CommandHandler("sporty_login", cmd_sporty_login, block=False))
+    app.add_handler(CommandHandler("sporty_today", cmd_sporty_today, block=False))
+    app.add_handler(CommandHandler("sporty_history", cmd_sporty_history, block=False))
+    app.add_handler(CallbackQueryHandler(button_callback, pattern=r"^(nav|act)_sporty", block=False))
     app.add_handler(CallbackQueryHandler(button_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_plain_text))
 

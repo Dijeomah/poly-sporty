@@ -21,6 +21,17 @@ docker compose up --build -d
 docker compose logs -f       # same log lines you'd see running bot.py directly
 ```
 
+## Daily logs
+
+Logs also go to `/data/logs` on the volume: `bot.log` is today's, earlier days
+are `bot.log.YYYY-MM-DD`, kept for 30 days. Days roll over at midnight in the
+container's timezone (UTC unless you change it).
+
+```bash
+docker compose exec sniping-bot ls logs
+docker compose exec sniping-bot tail -f logs/bot.log
+```
+
 ## Logging in to SportyBet (CAPTCHA/2FA)
 
 **Optional, owner only.** Booking codes are created without a login; a saved

@@ -174,6 +174,7 @@ class PredictionEngine:
 
     def __init__(self):
         self._mem_cache: dict = {}    # sport_key -> list[Game] (in-memory)
+        self._odds_locks: dict[str, asyncio.Lock] = {}  # one fetch per sport at a time
         self._pred_cache: dict = {}   # af_fixture_id -> (timestamp, data)
         self._pred_cache_ttl = 300    # 5 minutes for predictions
         self._daily_cache: Optional[dict] = None  # loaded from file
@@ -279,6 +280,12 @@ class PredictionEngine:
             return []
 
     async def get_odds(self, sport_key: str) -> list[Game]:
+        """Odds for a sport. Serialised per sport so users generating at the
+        same time share one paid API call instead of each making their own."""
+        async with self._odds_locks.setdefault(sport_key, asyncio.Lock()):
+            return await self._get_odds(sport_key)
+
+    async def _get_odds(self, sport_key: str) -> list[Game]:
         """Fetch odds from The Odds API for a sport. Returns list of Game objects.
         Costs 1 API credit per call — uses daily file cache to avoid repeats.
         """
@@ -849,8 +856,8 @@ class PredictionEngine:
 # Discovered SportyBet internal API (via network interception):
 #
 # Base URL:          https://www.sportybet.com/api/ng
-# Auth:              Cookie-based (accessToken from login session)
-# Session file:      .sportybet_session.json (Playwright storage state)
+# Auth:              none needed for events or booking codes
+# Session file:      sessions/<telegram_user_id>.json (optional fallback login)
 #
 # Key endpoints:
 #   POST /orders/share                          → create booking code
@@ -1881,6 +1888,9 @@ class SportyBetBooker:
 class SportyBot:
     """Main orchestrator for SportyBet predictions and booking."""
 
+    MAX_DAILY_PICKS = 5
+    BUSY_ERROR = "Still working on your previous request. Please wait for it to finish."
+
     def __init__(self, user_key: str, engine: Optional["PredictionEngine"] = None):
         """user_key identifies whose bot this is — a Telegram user id (as a
         string) — giving each user their own SportyBet session, rollover,
@@ -1894,6 +1904,8 @@ class SportyBot:
         self.rollover: Optional[RolloverPlan] = None
         self._rollover_task: Optional[asyncio.Task] = None
         self._notify_callback = None
+        # One generation at a time per user, so daily limits can't be raced.
+        self._generation_lock = asyncio.Lock()
 
     def set_notify_callback(self, callback):
         """Set async callback for Telegram notifications."""
@@ -2216,6 +2228,18 @@ class SportyBot:
         Returns:
             BookingResult
         """
+        # A rollover's own scheduled pick waits its turn; a manual one doesn't.
+        if enforce_daily_limit and self._generation_lock.locked():
+            return BookingResult(success=False, error=self.BUSY_ERROR)
+        async with self._generation_lock:
+            return await self._generate_accumulator_from_sportybet(
+                target_odds, settings, days_ahead, enforce_daily_limit, league_key
+            )
+
+    async def _generate_accumulator_from_sportybet(self, target_odds: float, settings,
+                                                   days_ahead: Optional[float],
+                                                   enforce_daily_limit: bool,
+                                                   league_key: Optional[str]) -> BookingResult:
         # Up to 5 accumulator generations per user per day — regenerating
         # after that would just be asked to try again tomorrow.
         MAX_DAILY_RUNS = 5
@@ -2411,6 +2435,20 @@ class SportyBot:
         Returns:
             BookingResult
         """
+        if self._generation_lock.locked():
+            return BookingResult(success=False, error=self.BUSY_ERROR)
+        async with self._generation_lock:
+            return await self._find_daily_pick(target_odds, settings, rollover_day, days_ahead)
+
+    async def _find_daily_pick(self, target_odds: float, settings,
+                               rollover_day: Optional[int],
+                               days_ahead: Optional[float]) -> BookingResult:
+        if await spdb.get_todays_pick_count(self.user_key) >= self.MAX_DAILY_PICKS:
+            return BookingResult(
+                success=False,
+                error=f"Daily limit reached ({self.MAX_DAILY_PICKS} picks/day). Try again tomorrow.",
+            )
+
         window_note = f" (within {days_ahead:.0f}d)" if days_ahead else ""
         await self._notify(f"Searching for daily pick at ~{target_odds} odds{window_note}...")
 
@@ -2427,6 +2465,9 @@ class SportyBot:
                     error="No games found matching criteria"
                 )
 
+            # Counted before the analysis, not after booking: a vetoed pick
+            # costs just as much Claude usage as a booked one.
+            await spdb.increment_todays_pick_count(self.user_key)
             selection, claude_verdict = await self._claude_daily_pick(games, settings)
             if not selection:
                 return BookingResult(
@@ -2696,8 +2737,7 @@ class SportyBot:
             return False
 
         now = time.time()
-        db_id = await spdb.create_rollover(self.user_key, days, daily_odds)
-
+        # Claimed before the first await, so a double tap can't start two.
         self.rollover = RolloverPlan(
             total_days=days,
             target_odds=daily_odds,
@@ -2705,9 +2745,13 @@ class SportyBot:
             history=[],
             active=True,
             start_time=now,
-            db_id=db_id,
             next_run_at=now,
         )
+        try:
+            self.rollover.db_id = await spdb.create_rollover(self.user_key, days, daily_odds)
+        except Exception:
+            self.rollover = None
+            raise
 
         await self._notify(
             f"Rollover STARTED!\n\n"

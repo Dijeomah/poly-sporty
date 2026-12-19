@@ -3,3 +3,5 @@ positions.db
 __pycache__/
 *.pyc
 venv/
+logs/
+.sportybet_session.json

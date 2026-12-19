@@ -33,6 +33,10 @@ RESEARCH_TOOLS = "WebSearch,WebFetch"
 MODEL = os.getenv("CLAUDE_ANALYST_MODEL", "")
 
 
+MAX_CONCURRENT_BATCHES = 4
+_batch_slots = asyncio.Semaphore(MAX_CONCURRENT_BATCHES)
+
+
 def is_available() -> bool:
     """True if the `claude` CLI is on PATH — callers skip analysis otherwise."""
     return shutil.which("claude") is not None
@@ -223,10 +227,10 @@ async def analyze_candidates(candidates: list[dict], safe_market_names: set,
 
 async def analyze_all(candidates: list[dict], safe_market_names: set,
                       research: bool = True, batch_size: int = 5,
-                      concurrency: int = 4,
                       choose_selection: Optional[dict] = None,
                       ) -> Optional[tuple[list[Optional[dict]], list[dict]]]:
-    """Score every candidate, split into batches run `concurrency` at a time.
+    """Score every candidate, split into batches. At most MAX_CONCURRENT_BATCHES
+    run at once across all users, so simultaneous requests queue here.
 
     choose_selection: {min_odds, max_odds, min_confidence} switches Claude
     from judging the bot's pick to choosing the best selection itself; each
@@ -243,10 +247,9 @@ async def analyze_all(candidates: list[dict], safe_market_names: set,
         (start, candidates[start:start + batch_size])
         for start in range(0, len(candidates), batch_size)
     ]
-    sem = asyncio.Semaphore(concurrency)
 
     async def run(batch):
-        async with sem:
+        async with _batch_slots:
             return await analyze_candidates(batch, safe_market_names, research=research,
                                             choose_selection=choose_selection)
 
