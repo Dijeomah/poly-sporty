@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS sporty_picks (
     commence_time TEXT DEFAULT '',
     placed_at REAL NOT NULL,
     settled INTEGER NOT NULL DEFAULT 0,
-    won INTEGER
+    won INTEGER,
+    ticket_id TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS sporty_acca_runs (
@@ -70,6 +71,7 @@ async def init_sporty_db():
         existing_cols = {row[1] for row in await cursor.fetchall()}
 
         migrations = {
+            "ticket_id": "ALTER TABLE sporty_picks ADD COLUMN ticket_id TEXT NOT NULL DEFAULT ''",
             "pick_kind": "ALTER TABLE sporty_picks ADD COLUMN pick_kind TEXT NOT NULL DEFAULT 'winner'",
             "telegram_user_id": "ALTER TABLE sporty_picks ADD COLUMN telegram_user_id INTEGER NOT NULL DEFAULT 0",
         }
@@ -163,6 +165,7 @@ async def add_pick(
     commence_time: str = "",
     rollover_day: int | None = None,
     pick_kind: str = "winner",
+    ticket_id: str = "",
 ) -> int:
     """Record a booked pick/leg for this user. Returns row id."""
     async with aiosqlite.connect(DB_PATH) as db:
@@ -170,11 +173,11 @@ async def add_pick(
             """INSERT INTO sporty_picks
                (telegram_user_id, kind, rollover_day, fixture_id, af_fixture_id, home_team,
                 away_team, league, sport, selection, pick_side, pick_kind, odds, confidence,
-                booking_code, commence_time, placed_at, settled, won)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)""",
+                booking_code, commence_time, placed_at, ticket_id, settled, won)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)""",
             (int(telegram_user_id), kind, rollover_day, fixture_id, af_fixture_id, home_team,
              away_team, league, sport, selection, pick_side, pick_kind, odds, confidence,
-             booking_code, commence_time, time.time()),
+             booking_code, commence_time, time.time(), ticket_id),
         )
         await db.commit()
         return cursor.lastrowid
@@ -240,15 +243,16 @@ async def get_history_stats(telegram_user_id) -> dict:
 
 async def get_todays_codes() -> list[dict]:
     """Every user's booking codes generated today (Nigerian time, UTC+1),
-    newest first, each with its legs. Deliberately carries no user ids: this
+    newest first, each with its legs. Tickets SportyBet gave no code for are
+    included with an empty code. Deliberately carries no user ids: this
     list is shown to everyone."""
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute(
-            """SELECT booking_code, fixture_id, home_team, away_team, selection, odds,
+            """SELECT booking_code, ticket_id, fixture_id, home_team, away_team, selection, odds,
                       commence_time, placed_at
                FROM sporty_picks
-               WHERE booking_code != ''
+               WHERE (booking_code != '' OR ticket_id != '')
                AND date(placed_at, 'unixepoch', '+1 hour') = date('now', '+1 hour')
                ORDER BY placed_at DESC, id DESC"""
         )
@@ -256,7 +260,7 @@ async def get_todays_codes() -> list[dict]:
 
     tickets: dict[str, dict] = {}
     for r in rows:
-        t = tickets.setdefault(r["booking_code"], {
+        t = tickets.setdefault(r["booking_code"] or r["ticket_id"], {
             "code": r["booking_code"], "placed_at": r["placed_at"],
             "total_odds": 1.0, "legs": [],
         })
@@ -266,7 +270,13 @@ async def get_todays_codes() -> list[dict]:
             continue
         t["total_odds"] *= r["odds"]
         t["legs"].insert(0, dict(r))
-    return list(tickets.values())
+
+    # Users who built the same ticket share a code; without one, match the legs.
+    unique = {}
+    for t in tickets.values():
+        legs = frozenset((leg["fixture_id"], leg["selection"]) for leg in t["legs"])
+        unique.setdefault(t["code"] or legs, t)
+    return list(unique.values())
 
 
 # ── Daily accumulator-regeneration limit ─────────────────────────────────────
@@ -332,7 +342,7 @@ async def get_todays_used_event_ids(telegram_user_id) -> set:
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
             """SELECT DISTINCT fixture_id FROM sporty_picks
-               WHERE telegram_user_id=? AND kind='acca_leg_sb'
+               WHERE telegram_user_id=? AND kind IN ('acca_leg_sb', 'acca_leg_manual')
                AND date(placed_at, 'unixepoch') = date('now')""",
             (int(telegram_user_id),),
         )

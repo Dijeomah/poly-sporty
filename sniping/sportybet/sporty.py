@@ -16,6 +16,7 @@ import math
 import os
 import re
 import time
+import uuid
 from dataclasses import dataclass, asdict, field
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
@@ -49,6 +50,19 @@ LEAGUE_PRESETS: dict[str, dict] = {
     "bundesliga": {"name": "Bundesliga",       "ids": {"sr:tournament:35"}},
     "ligue1":     {"name": "Ligue 1",          "ids": {"sr:tournament:34"}},
 }
+
+# The same competitions on The Odds API, used when SportyBet refuses requests.
+ODDS_API_LEAGUES = {
+    "ucl": "soccer_uefa_champs_league", "epl": "soccer_epl", "laliga": "soccer_spain_la_liga",
+    "seriea": "soccer_italy_serie_a", "bundesliga": "soccer_germany_bundesliga",
+    "ligue1": "soccer_france_ligue_one",
+}
+# Each sport costs one API credit per day, so this list is deliberately short.
+MANUAL_SPORT_KEYS = [
+    *ODDS_API_LEAGUES.values(), "soccer_uefa_europa_league", "soccer_efl_champ",
+    "basketball_nba", "icehockey_nhl",
+]
+MANUAL_MAX_LEGS = 15  # people add these by hand
 
 # Tier 1: UCL + the big five leagues.
 TIER1_TOURNAMENTS = set().union(*(p["ids"] for p in LEAGUE_PRESETS.values()))
@@ -144,6 +158,9 @@ class BookingResult:
     # rollover schedule its next pick right after this ticket's games
     # actually finish, instead of a blind 24h timer.
     latest_kickoff: Optional[str] = None
+    # A finished ticket without a booking code: SportyBet refused the request,
+    # so the user adds the games in SportyBet themselves.
+    manual: bool = False
 
 
 @dataclass
@@ -175,6 +192,8 @@ class PredictionEngine:
     def __init__(self):
         self._mem_cache: dict = {}    # sport_key -> list[Game] (in-memory)
         self._odds_locks: dict[str, asyncio.Lock] = {}  # one fetch per sport at a time
+        self._cache_day = date.today()
+        self.odds_error = ""          # why the last Odds API call failed, if it did
         self._pred_cache: dict = {}   # af_fixture_id -> (timestamp, data)
         self._pred_cache_ttl = 300    # 5 minutes for predictions
         self._daily_cache: Optional[dict] = None  # loaded from file
@@ -279,11 +298,24 @@ class PredictionEngine:
             logger.error(f"Error fetching sports: {e}")
             return []
 
+    async def budget_sport_keys(self) -> list[str]:
+        """The in-season MANUAL_SPORT_KEYS: about 10 credits a day, which fits
+        The Odds API's 500-a-month plan. The season check itself is free."""
+        active = {sp["key"] for sp in await self.get_available_sports()}
+        return [k for k in MANUAL_SPORT_KEYS if not active or k in active]
+
     async def get_odds(self, sport_key: str) -> list[Game]:
         """Odds for a sport. Serialised per sport so users generating at the
         same time share one paid API call instead of each making their own."""
         async with self._odds_locks.setdefault(sport_key, asyncio.Lock()):
-            return await self._get_odds(sport_key)
+            if self._cache_day != date.today():
+                self._cache_day = date.today()
+                self._mem_cache.clear()
+                self._daily_cache = None
+            games = await self._get_odds(sport_key)
+        # Lists are cached for the day, so drop games that have since started.
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return [g for g in games if g.commence_time > now]
 
     async def _get_odds(self, sport_key: str) -> list[Game]:
         """Fetch odds from The Odds API for a sport. Returns list of Game objects.
@@ -320,12 +352,17 @@ class PredictionEngine:
                     if resp.status != 200:
                         body = await resp.text()
                         logger.error(f"Odds API error {resp.status}: {body[:200]}")
+                        self.odds_error = (
+                            "The Odds API request limit is used up."
+                            if resp.status in (401, 429) else f"The Odds API returned an error ({resp.status})."
+                        )
                         return []
 
                     # Log remaining credits
                     remaining = resp.headers.get("x-requests-remaining", "?")
                     used = resp.headers.get("x-requests-used", "?")
                     logger.info(f"Odds API credits: {used} used, {remaining} remaining")
+                    self.odds_error = ""
 
                     data = await resp.json()
 
@@ -899,7 +936,7 @@ class SportyBetBooker:
     # requests go out one at a time, spaced apart, and game lists are reused.
     REQUEST_GAP_SEC = 0.75
     RETRY_DELAYS_SEC = (5, 20)
-    COOLDOWN_SEC = 120          # after the retries fail, leave SportyBet alone
+    COOLDOWN_SEC = 600          # after the retries fail, leave SportyBet alone
     EVENTS_TTL_SEC = 300
     EVENTS_STALE_MAX_SEC = 1800  # oldest list worth using if SportyBet refuses
     _events_cache: dict = {}     # sport_id -> (timestamp, events)
@@ -1959,7 +1996,10 @@ class SportyBot:
         lines.append(f"Odds API: {odds_status}")
         lines.append(f"API-Football: {football_status}")
 
-        lines.append("Booking codes: ready (no SportyBet login needed)")
+        if time.time() < SportyBetBooker._cooldown_until:
+            lines.append("Booking codes: unavailable, SportyBet is refusing requests (picks still work)")
+        else:
+            lines.append("Booking codes: ready (no SportyBet login needed)")
 
         # Rollover status
         if self.rollover and self.rollover.active:
@@ -2175,18 +2215,11 @@ class SportyBot:
 
         return approved
 
-    async def _claude_daily_pick(self, games: list, settings, max_games: int = 8):
-        """Pick the daily game with Claude: research the top `max_games`
-        odds-ranked candidates, veto weak ones, return the most confident
-        survivor as (BetSelection, verdict). Falls back to the top
-        odds-ranked game with verdict None when Claude is disabled or
-        unavailable; returns (None, None) if Claude vetoed them all.
-        """
-        fallback = (self.engine.selection_for(games[0]), None)
+    async def _claude_judge_games(self, pool: list, settings) -> Optional[list]:
+        """Claude's verdict on the odds-favoured winner of each game, in order
+        (None for a game it skipped). Returns None if Claude can't be used."""
         if not getattr(settings, "sporty_claude_enabled", True) or not claude_analyst.is_available():
-            return fallback
-
-        pool = games[:max_games]
+            return None
         items = []
         for g in pool:
             sel = self.engine.selection_for(g)
@@ -2204,9 +2237,8 @@ class SportyBot:
             })
 
         research = getattr(settings, "sporty_claude_research", True)
-        min_conf = getattr(settings, "sporty_claude_min_confidence", 0.75)
         await self._notify(
-            f"Claude is analysing the top {len(pool)} candidates"
+            f"Claude is analysing {len(pool)} games"
             f"{' (researching form, injuries, H2H)' if research else ''}..."
         )
         try:
@@ -2214,13 +2246,26 @@ class SportyBot:
                 items, self.booker._SAFE_MARKET_NAMES, research=research,
             )
         except Exception as e:
-            logger.error(f"Claude daily-pick analysis failed: {e}")
+            logger.error(f"Claude game analysis failed: {e}")
             analysis = None
         if analysis is None:
-            await self._notify("Claude analysis unavailable right now — using the odds-based pick.")
-            return fallback
+            await self._notify("Claude analysis unavailable right now — using the odds only.")
+            return None
+        return analysis[0]
 
-        verdicts, _ = analysis
+    async def _claude_daily_pick(self, games: list, settings, max_games: int = 8):
+        """Pick the daily game with Claude: research the top `max_games`
+        odds-ranked candidates, veto weak ones, return the most confident
+        survivor as (BetSelection, verdict). Falls back to the top
+        odds-ranked game with verdict None when Claude is disabled or
+        unavailable; returns (None, None) if Claude vetoed them all.
+        """
+        fallback = (self.engine.selection_for(games[0]), None)
+        pool = games[:max_games]
+        verdicts = await self._claude_judge_games(pool, settings)
+        if verdicts is None:
+            return fallback
+        min_conf = getattr(settings, "sporty_claude_min_confidence", 0.75)
         approved = [
             (g, v) for g, v in zip(pool, verdicts)
             if v and v["verdict"] != "avoid" and v["confidence"] >= min_conf
@@ -2298,12 +2343,20 @@ class SportyBot:
         )
 
         try:
-            candidates = await self._sportybet_candidates(
-                days_ahead=days_ahead,
-                leagues=preset["ids"] if preset else None,
-                big_leagues_only=getattr(settings, "sporty_big_leagues_only", True),
-                max_pick_odds=getattr(settings, "sporty_max_pick_odds", 3.0),
-            )
+            try:
+                candidates = await self._sportybet_candidates(
+                    days_ahead=days_ahead,
+                    leagues=preset["ids"] if preset else None,
+                    big_leagues_only=getattr(settings, "sporty_big_leagues_only", True),
+                    max_pick_odds=getattr(settings, "sporty_max_pick_odds", 3.0),
+                )
+            except SportyBetUnavailable as e:
+                logger.warning(f"{e} Building from The Odds API instead.")
+                await self._notify(
+                    "SportyBet isn't accepting requests, so there won't be a booking code. "
+                    "Building a ticket you can add yourself..."
+                )
+                return await self._manual_accumulator(target_odds, settings, days_ahead, league_key)
             if not candidates:
                 return BookingResult(
                     success=False,
@@ -2442,19 +2495,119 @@ class SportyBot:
                     latest_kickoff=max(kickoffs) if kickoffs else None,
                 )
             else:
-                await self._notify(
-                    f"Accumulator Built (booking failed):\n\n{summary}\n\n"
-                    f"Error: booking code creation failed"
-                )
+                # The games are real SportyBet ones, so still usable by hand.
+                await self._save_manual_legs(leg_details)
+                await spdb.increment_todays_run_count(self.user_key)
+                kickoffs = [leg["commence_time"] for leg in leg_details if leg.get("commence_time")]
                 return BookingResult(
-                    success=False, total_odds=round(current_odds, 2),
+                    success=True, manual=True, total_odds=round(current_odds, 2),
                     num_selections=len(api_selections), selections_summary=summary,
-                    error="Matched events but failed to generate booking code",
+                    latest_kickoff=max(kickoffs) if kickoffs else None,
                 )
 
         except Exception as e:
             logger.error(f"SportyBet-sourced accumulator error: {e}")
             return BookingResult(success=False, error=str(e))
+
+    async def _save_manual_legs(self, legs: list[dict], kind: str = "acca_leg_manual"):
+        """Log a ticket that has no booking code, its legs tied by a ticket id."""
+        ticket_id = uuid.uuid4().hex[:12]
+        sport_name_by_id = {v: k for k, v in SportyBetBooker.SPORT_IDS.items()}
+        for leg in legs:
+            try:
+                await spdb.add_pick(
+                    telegram_user_id=self.user_key, kind=kind, ticket_id=ticket_id,
+                    fixture_id=leg["event_id"], home_team=leg["home_team"],
+                    away_team=leg["away_team"], league=leg["league"],
+                    sport=leg.get("sport") or sport_name_by_id.get(leg.get("sport_id"), ""),
+                    selection=leg["selection"], pick_side=leg["pick_kind"],
+                    pick_kind=leg["pick_kind"], odds=leg["odds"],
+                    confidence=leg["confidence"], commence_time=leg["commence_time"],
+                )
+            except Exception as e:
+                logger.error(f"Failed to log manual leg history: {e}")
+
+    async def _manual_accumulator(self, target_odds: float, settings,
+                                  days_ahead: Optional[float],
+                                  league_key: Optional[str]) -> BookingResult:
+        """Build a ticket from The Odds API, for when SportyBet refuses requests.
+
+        Match-winner picks only, since that's the market The Odds API covers here.
+        """
+        if not ODDS_API_KEY:
+            return BookingResult(success=False, error="SportyBet is refusing requests and ODDS_API_KEY isn't set.")
+        if league_key:
+            keys = [ODDS_API_LEAGUES[league_key]]
+        else:
+            keys = await self.engine.budget_sport_keys()
+
+        self.engine.odds_error = ""
+        min_odds = getattr(settings, "sporty_min_pick_odds", 1.20)
+        max_odds = getattr(settings, "sporty_max_pick_odds", 3.0)
+        games = []
+        for key in keys:
+            for g in await self.engine.get_odds(key):
+                if self.engine._within_window(g.commence_time, days_ahead) and min_odds <= g.best_odds <= max_odds:
+                    g.confidence = self.engine._compute_confidence(g)
+                    games.append(g)
+        if not games:
+            return BookingResult(
+                success=False,
+                error="SportyBet is refusing requests. " + (self.engine.odds_error or "The Odds API has no matching games."),
+            )
+
+        used = await spdb.get_todays_used_event_ids(self.user_key)
+        games = [g for g in games if g.fixture_id not in used] or games
+        games.sort(key=lambda g: -g.confidence)
+
+        pool = games[:getattr(settings, "sporty_claude_max_games", 30)]
+        verdicts = await self._claude_judge_games(pool, settings)
+        notes = {}
+        if verdicts is not None:
+            min_conf = getattr(settings, "sporty_claude_min_confidence", 0.75)
+            backed = [
+                (g, v) for g, v in zip(pool, verdicts)
+                if v and v["verdict"] != "avoid" and v["confidence"] >= min_conf
+            ]
+            if not backed:
+                return BookingResult(
+                    success=False,
+                    error="Claude vetoed every candidate game — nothing safe enough to back right now.",
+                )
+            backed.sort(key=lambda gv: -gv[1]["confidence"])
+            games = [g for g, _ in backed]
+            notes = {g.fixture_id: v for g, v in backed}
+
+        legs, lines, total = [], [], 1.0
+        for g in games[:min(settings.sporty_max_legs, MANUAL_MAX_LEGS)]:
+            if total >= target_odds:
+                break
+            sel = self.engine.selection_for(g)
+            verdict = notes.get(g.fixture_id)
+            kickoff = datetime.fromisoformat(g.commence_time.replace("Z", "+00:00")) + timedelta(hours=1)
+            pick = "Draw" if g.best_pick == "draw" else f"{sel.selection} to win"
+            total *= sel.odds
+            lines.append(
+                f"{len(legs) + 1}. {g.home_team} vs {g.away_team} ({g.league})\n"
+                f"   {kickoff:%a %d %b, %H:%M} Nigerian time\n"
+                f"   {pick} @ {sel.odds:.2f}" + (f" | Claude {verdict['confidence']:.0%}" if verdict else "")
+            )
+            legs.append({
+                "event_id": g.fixture_id, "home_team": g.home_team, "away_team": g.away_team,
+                "league": g.league, "sport": g.sport, "commence_time": g.commence_time,
+                "selection": pick, "pick_kind": g.best_pick, "odds": sel.odds,
+                "confidence": verdict["confidence"] if verdict else g.confidence,
+            })
+
+        summary = "\n".join(lines) + f"\n\nTotal Odds: {total:.2f}\nTarget: {target_odds:.2f}\nLegs: {len(legs)}"
+        if total < target_odds:
+            summary += f"\n\nNote: {target_odds:.0f}x wasn't possible with the available games."
+        await self._save_manual_legs(legs)
+        await spdb.increment_todays_run_count(self.user_key)
+        return BookingResult(
+            success=True, manual=True, total_odds=round(total, 2), num_selections=len(legs),
+            selections_summary=summary, latest_kickoff=max(leg["commence_time"] for leg in legs),
+        )
 
     async def find_daily_pick(self, target_odds: float, settings,
                                rollover_day: Optional[int] = None,
@@ -2492,6 +2645,7 @@ class SportyBot:
             games = await self.engine.daily_pick_candidates(
                 target_odds=target_odds,
                 min_prob=settings.sporty_min_probability,
+                sport_keys=await self.engine.budget_sport_keys(),
                 days_ahead=days_ahead,
             )
 
@@ -2528,7 +2682,14 @@ class SportyBot:
             # substitute a safer cross-market pick (Over/Under, GG/NG, Double
             # Chance) for the original match-winner one — result.selections_summary
             # and result.leg_details reflect what was ACTUALLY booked.
-            result = await self.booker.book_selections([selection])
+            try:
+                result = await self.booker.book_selections([selection])
+            except SportyBetUnavailable as e:
+                logger.warning(f"{e} Sending the pick without a booking code.")
+                result = BookingResult(success=True, manual=True, total_odds=selection.odds, num_selections=1)
+            if not result.success and result.leg_details:
+                # Found on SportyBet, but it refused to create the code.
+                result.success, result.manual, result.error = True, True, None
             if result.leg_details:
                 booked = result.leg_details[0]
                 display_summary = (
@@ -2561,11 +2722,15 @@ class SportyBot:
                         odds=booked["odds"] if booked else selection.odds,
                         confidence=selection.confidence,
                         booking_code=result.booking_code or "",
+                        ticket_id=uuid.uuid4().hex[:12] if result.manual else "",
                         commence_time=game.commence_time,
                     )
                 except Exception as e:
                     logger.error(f"Failed to log pick history: {e}")
 
+                if result.manual:
+                    result.selections_summary = display_summary
+                    return result
                 await self._notify(
                     f"Daily Pick BOOKED!\n\n"
                     f"{display_summary}\n\n"
@@ -2875,6 +3040,12 @@ class SportyBot:
                 result = await self.generate_accumulator_from_sportybet(
                     self.rollover.target_odds, settings, days_ahead=1, enforce_daily_limit=False
                 )
+
+                if result.manual:
+                    await self._notify(
+                        f"Rollover day {day} pick (no booking code)\n\n{result.selections_summary}\n\n"
+                        "Add these games in SportyBet yourself, and check the odds there first."
+                    )
 
                 self.rollover.history.append({
                     "day": day,

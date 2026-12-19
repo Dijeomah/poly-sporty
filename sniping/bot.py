@@ -660,6 +660,13 @@ def _sporty_keyboard(sbot, with_refresh: bool = False) -> InlineKeyboardMarkup:
 
 
 def _acca_result_text(result, title: str = "Accumulator") -> str:
+    if result.success and result.manual:
+        return (
+            f"{title} READY (no booking code)\n\n"
+            f"{fit_message(result.selections_summary)}\n\n"
+            "SportyBet wouldn't create a code, so add these games in SportyBet yourself. "
+            "Check the odds there first, because they may differ."
+        )
     if result.success:
         return (
             f"{title} BOOKED!\n\n"
@@ -709,21 +716,9 @@ async def cmd_sporty_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = await update.message.reply_text(f"Searching for daily pick at ~{target_odds} odds...")
     result = await sbot.find_daily_pick(target_odds, settings, days_ahead=days_ahead)
 
-    if result.success:
-        await tg_retry(lambda: msg.edit_text(
-            f"Daily Pick BOOKED!\n\n"
-            f"{fit_message(result.selections_summary)}\n\n"
-            f"Booking Code: {result.booking_code}\n"
-            f"Use code on sportybet.com.ng",
-            reply_markup=InlineKeyboardMarkup([_back_button()]),
-        ))
-    else:
-        text = f"Daily Pick Result:\n\n"
-        if result.selections_summary:
-            text += f"{fit_message(result.selections_summary)}\n\n"
-        if result.error:
-            text += f"Note: {result.error}"
-        await tg_retry(lambda: msg.edit_text(text, reply_markup=InlineKeyboardMarkup([_back_button()])))
+    await tg_retry(lambda: msg.edit_text(
+        _acca_result_text(result, "Daily Pick"), reply_markup=InlineKeyboardMarkup([_back_button()]),
+    ))
 
 
 async def cmd_sporty_acca(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -759,20 +754,9 @@ async def cmd_sporty_acca(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = await update.message.reply_text(f"Building accumulator for {target:.0f}x odds...")
     result = await sbot.generate_accumulator_from_sportybet(target, settings, days_ahead=days_ahead)
 
-    if result.success:
-        await tg_retry(lambda: msg.edit_text(
-            f"Accumulator BOOKED!\n\n"
-            f"{fit_message(result.selections_summary)}\n\n"
-            f"Booking Code: {result.booking_code}",
-            reply_markup=InlineKeyboardMarkup([_back_button()]),
-        ))
-    else:
-        text = f"Accumulator Result:\n\n"
-        if result.selections_summary:
-            text += f"{fit_message(result.selections_summary)}\n\n"
-        if result.error:
-            text += f"Note: {result.error}"
-        await tg_retry(lambda: msg.edit_text(text, reply_markup=InlineKeyboardMarkup([_back_button()])))
+    await tg_retry(lambda: msg.edit_text(
+        _acca_result_text(result, "Accumulator"), reply_markup=InlineKeyboardMarkup([_back_button()]),
+    ))
 
 
 def _make_league_acca_cmd(league_key: str):
@@ -991,12 +975,14 @@ async def _sporty_today_text() -> str:
         return "No booking codes generated yet today.\nCreate one with /sporty_pick or /sporty_acca."
 
     now = datetime.now(timezone.utc)
-    max_legs = 5
     text = f"Today's Booking Codes ({len(tickets)})\n" + "=" * 28
     for shown, t in enumerate(tickets):
         legs = t["legs"]
         started = any(k and k <= now for k in map(_kickoff, legs))
-        block = f"\n\nCode: {t['code']}  |  {t['total_odds']:.2f}x  |  {len(legs)} game(s)"
+        # Without a code people need every game, not just the first few.
+        max_legs = 5 if t["code"] else len(legs)
+        label = f"Code: {t['code']}" if t["code"] else "No code, add these yourself"
+        block = f"\n\n{label}  |  {t['total_odds']:.2f}x  |  {len(legs)} game(s)"
         if started:
             block += "\n(some games have already started)"
         for leg in legs[:max_legs]:
@@ -1346,19 +1332,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         result = await sbot.find_daily_pick(settings.sporty_default_odds, settings)
 
-        if result.success:
-            text = (
-                f"Daily Pick BOOKED!\n\n"
-                f"{fit_message(result.selections_summary)}\n\n"
-                f"Booking Code: {result.booking_code}"
-            )
-        else:
-            text = f"Daily Pick Result:\n\n"
-            if result.selections_summary:
-                text += f"{fit_message(result.selections_summary)}\n\n"
-            if result.error:
-                text += f"Note: {result.error}"
-
+        text = _acca_result_text(result, "Daily Pick")
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("Back to SportyBet", callback_data="nav_sporty")],
             _back_button(),
@@ -1378,19 +1352,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         result = await sbot.generate_accumulator_from_sportybet(settings.sporty_acca_target, settings)
 
-        if result.success:
-            text = (
-                f"Accumulator BOOKED!\n\n"
-                f"{fit_message(result.selections_summary)}\n\n"
-                f"Booking Code: {result.booking_code}"
-            )
-        else:
-            text = f"Accumulator Result:\n\n"
-            if result.selections_summary:
-                text += f"{fit_message(result.selections_summary)}\n\n"
-            if result.error:
-                text += f"Note: {result.error}"
-
+        text = _acca_result_text(result, "Accumulator")
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("Back to SportyBet", callback_data="nav_sporty")],
             _back_button(),

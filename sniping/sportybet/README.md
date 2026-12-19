@@ -44,6 +44,14 @@ one: users generate a code here, then load it in their own SportyBet app.
 `/sporty_login` is owner-only and optional. If an anonymous booking fails, the
 bot retries with the owner's saved session on the owner's own tickets.
 
+### When SportyBet refuses the server
+
+SportyBet can answer automated traffic with a `202 challenge`, as it does for
+some hosting providers. The bot doesn't try to get around that. It builds the
+ticket from The Odds API instead (match winners only, at most 15 games) and
+marks it as having no booking code, so people add the games themselves. It tries
+SportyBet again on later requests, at most once every 10 minutes.
+
 ## What it actually does
 
 - `/sporty_pick [odds] [days]` — one single-game pick near the target odds.
